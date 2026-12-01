@@ -1,0 +1,819 @@
+use super::*;
+
+    #[cfg(feature = "foc")]
+    const SAMPLE_MINIATA_CFG: &str = r#"
+# Sample Miniata configuration
+[board]
+name: miniata-stm32h5
+description: Miniata Ultra-Compact Integrated FOC Actuator (STM32H503KB)
+mcu: stm32h503kbu6
+
+[communication uart1]
+protocol: uart
+bootloader: true
+tx_pin: PB6
+rx_pin: PB7
+bitrate: 250000
+
+[bootloader]
+mailbox_address: 0x20007FF8
+
+[safety]
+max_voltage: 12.6
+max_current: 5.0
+max_velocity_rad: 200.0
+temp_limit_mosfet: 85.0
+
+[defaults]
+node_id: 1
+pole_pairs: 7
+voltage_limit: 6.0
+current_limit: 2.0
+velocity_limit: 100.0
+pid_velocity_p: 0.25
+pid_velocity_i: 3.5
+pid_velocity_d: 0.001
+pid_velocity_output_ramp: 100.0
+pid_angle_p: 25.0
+pid_angle_i: 0.0
+pid_angle_d: 0.05
+lpf_velocity_tf: 0.015
+lpf_angle_tf: 0.0
+
+[motor_driver]
+type: drv8311
+topology: half_bridge
+pwm_pin: PB5, PA9, PA8
+en_pin: PB1, PB0, PA7
+sleep_pin: PB15
+fault_pin: ^!PB12
+
+[sensor motor]
+type: mt6701_ssi
+bus: SPI2
+
+[assets]
+bootloader_bin: katapult_uart.bin
+firmware_bin: firmware_miniata.bin
+"#;
+
+    #[test]
+    fn parse_pin_modifiers() {
+        let p1 = PinSpec::parse("^!PB12");
+        assert_eq!(p1.pin, "PB12");
+        assert!(p1.inverted);
+        assert_eq!(p1.pull, PinPull::Up);
+        assert_eq!(p1.to_klipper_string(), "^!PB12");
+
+        let p2 = PinSpec::parse("!^PA9");
+        assert_eq!(p2.pin, "PA9");
+        assert!(p2.inverted);
+        assert_eq!(p2.pull, PinPull::Up);
+
+        let p3 = PinSpec::parse("~PB1");
+        assert_eq!(p3.pin, "PB1");
+        assert!(!p3.inverted);
+        assert_eq!(p3.pull, PinPull::Down);
+
+        let p4 = PinSpec::parse("PB5");
+        assert_eq!(p4.pin, "PB5");
+        assert!(!p4.inverted);
+        assert_eq!(p4.pull, PinPull::None);
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn parse_sample_miniata() {
+        let config = parse_barefoc_cfg(SAMPLE_MINIATA_CFG).expect("Valid miniata cfg");
+        assert_eq!(config.board.name, "miniata-stm32h5");
+        assert_eq!(config.board.mcu, "stm32h503kbu6");
+        assert_eq!(config.board.family, "stm32h5");
+        assert_eq!(config.board.system_clock_hz, 250_000_000);
+        assert_eq!(config.memory.app_origin, 0x08004000);
+        assert!(config.bootloader.enabled);
+        let (host_name, host) = config.primary_host_port().unwrap();
+        assert_eq!(host_name, "uart1");
+        assert_eq!(host.protocol, "uart");
+        assert_eq!(host.peripheral.as_deref(), Some("USART1"));
+        assert_eq!(host.bitrate, Some(250000));
+        assert!(host.bootloader);
+        assert_eq!(config.safety.max_voltage_v, 12.6);
+        assert_eq!(config.defaults.voltage_limit, 6.0);
+        assert_eq!(config.defaults.pole_pairs, 7);
+        let gd = config.motor_driver.values().next().unwrap();
+        assert_eq!(gd.driver_type, "drv8311");
+        assert_eq!(gd.topology, "half_bridge");
+        assert_eq!(gd.pwm_frequency_hz, 24000);
+        assert_eq!(gd.fault_pin.as_ref().unwrap().pin, "PB12");
+        assert!(gd.fault_pin.as_ref().unwrap().inverted);
+        assert_eq!(gd.fault_pin.as_ref().unwrap().pull, PinPull::Up);
+        let motor_sensor = &config.sensor["motor"];
+        assert_eq!(motor_sensor.active_type(), "mt6701_ssi");
+        assert_eq!(motor_sensor.effective_cpr(), 16384);
+
+        let serialized = serialize_barefoc_cfg(&config).expect("Serialize cfg");
+        assert!(serialized.contains("[communication uart1]"));
+        assert!(serialized.contains("pwm_pin: PB5, PA9, PA8"));
+        let reloaded = parse_barefoc_cfg(&serialized).expect("Reload cfg");
+        assert_eq!(config, reloaded);
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn parse_klipper_comments_multiline_and_yes_no() {
+        let cfg_str = r#"
+; Semicolon header comment
+[board]
+name: test-board # inline comment
+description: Motor Driver, Rev 2 ; comma in description
+mcu: stm32g431cbu6
+status_leds: PC6
+
+[communication fdcan1]
+protocol: can
+bootloader: yes
+tx_pin: PB9
+rx_pin: PB8
+bitrate: 1000000
+
+[bootloader]
+enabled: no
+
+[safety]
+max_voltage: 24.0
+
+[motor_driver]
+type: drv8316
+topology: half_bridge
+high_pwm_pin:
+    PA10,
+    PA9,
+    PA8
+low_pwm_pin: PB15, PB14, PB13
+
+[sensor motor]
+type: mt6701
+bus: SPI1
+cs_pin: !PA4
+"#;
+        let cfg = parse_barefoc_cfg(cfg_str).expect("Klipper features should parse");
+        assert_eq!(cfg.board.name, "test-board");
+        assert_eq!(cfg.board.description, "Motor Driver, Rev 2");
+        assert_eq!(cfg.board.status_leds.len(), 1);
+        assert_eq!(cfg.board.status_leds[0].pin, "PC6");
+        assert!(cfg.communication["fdcan1"].bootloader);
+        assert!(!cfg.bootloader.enabled);
+        let gd = cfg.motor_driver.values().next().unwrap();
+        assert_eq!(gd.high_pwm_pin.len(), 3);
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn parse_four_channel_h_bridge_and_named_gate_drivers() {
+        let fish_cfg = r#"
+[board]
+name: fishyservo-stm32h5
+description: FishyServo
+mcu: stm32h503kbu6
+
+[communication i3c2]
+protocol: i3c
+bootloader: true
+scl_pin: PB3
+sda_pin: PB4
+bitrate: 1000000
+address: 0x40
+
+[communication i2c1]
+protocol: i2c
+role: master
+scl_pin: PB6
+sda_pin: PB7
+mux: tca9548a
+mux_address: 0x70
+
+[bootloader]
+mailbox_address: 0x20007FE0
+
+[safety]
+max_voltage: 6.0
+max_current: 2.0
+max_velocity_rad: 50.0
+
+[defaults]
+voltage_limit: 5.0
+current_limit: 1.0
+velocity_limit: 50.0
+
+[kinematics j0]
+type: 1dof
+motor: 0
+sensor: 0
+
+[kinematics j1]
+type: 1dof
+motor: 1
+sensor: 1
+
+[kinematics j2]
+type: 1dof
+motor: 2
+sensor: 2
+
+[kinematics j3]
+type: 1dof
+motor: 3
+sensor: 3
+
+[motor_driver]
+type: drv8411a
+topology: h_bridge
+high_pwm_pin: PA9, PA8, PA6, PA15
+low_pwm_pin: PB0, PB15, PA7, PB5
+current_sense: lowside
+current_adc_pin: PA5, PA3, PA4, PA2
+ripropi_ohms: 1000.0
+
+[sensor s0]
+type: tmag5273
+bus: i2c1
+mux_channel: 0
+
+[sensor s1]
+type: tmag5273
+bus: i2c1
+mux_channel: 1
+"#;
+        let cfg = parse_barefoc_cfg(fish_cfg).expect("Array H-bridge board");
+        let gd = cfg.motor_driver.values().next().unwrap();
+        assert_eq!(gd.topology, "h_bridge");
+        assert_eq!(gd.high_pwm_pin.len(), 4);
+        assert_eq!(gd.effective_current_sense(), "lowside");
+        assert_eq!(cfg.communication["i3c2"].protocol, "i3c");
+        assert_eq!(cfg.communication["i3c2"].peripheral.as_deref(), Some("I3C2"));
+        assert_eq!(cfg.communication["i2c1"].protocol, "i2c");
+        assert_eq!(cfg.communication["i2c1"].peripheral.as_deref(), Some("I2C1"));
+        assert_eq!(cfg.sensor["s0"].effective_cpr(), 65536);
+        assert_eq!(cfg.sensor["s0"].addresses, vec![0x35, 0x22, 0x78, 0x44]);
+        assert_eq!(cfg.kinematics.len(), 4);
+        assert_eq!(cfg.kinematics["j0"].joint_type, "1dof");
+        assert_eq!(cfg.kinematics["j3"].motor, Some(3));
+        assert_eq!(cfg.kinematics_coupling_mask, 0x00);
+        assert_eq!(cfg.kinematics_sensor_map, [0, 1, 2, 3]);
+
+        // Also test named multi-driver [motor_driver <name>] with generic default
+        let multi_cfg = r#"
+[board]
+name: dual-generic
+mcu: stm32h503kbu6
+
+[safety]
+max_voltage: 12.0
+
+[motor_driver drv_a]
+topology: h_bridge
+high_pwm_pin: PA9
+low_pwm_pin: PB0
+
+[motor_driver drv_b]
+topology: h_bridge
+high_pwm_pin: PA8
+low_pwm_pin: PB15
+
+[sensor s0]
+type: virtual
+"#;
+        let multi = parse_barefoc_cfg(multi_cfg).expect("Named multi-driver board");
+        assert_eq!(multi.motor_driver.len(), 2);
+        assert_eq!(multi.motor_driver["drv_a"].driver_type, "generic");
+        assert_eq!(multi.motor_driver["drv_b"].driver_type, "generic");
+    }
+
+    #[test]
+    fn reject_shared_pin_dual_bootloader_transports() {
+        let cfg_str = r#"
+[board]
+mcu: stm32h503kbu6
+
+[communication uart1]
+protocol: uart
+bootloader: true
+tx_pin: PB6
+rx_pin: PB7
+bitrate: 250000
+
+[communication i2c1]
+protocol: i2c
+bootloader: true
+scl_pin: PB6
+sda_pin: PB7
+address: 0x30
+"#;
+        let err = parse_bareboot_cfg(cfg_str).unwrap_err();
+        assert!(err.contains("Pin conflict"), "Expected pin conflict error, got: {err}");
+    }
+
+    #[test]
+    fn allow_distinct_pin_multi_bootloader_transports() {
+        let cfg_str = r#"
+[board]
+mcu: stm32h503kbu6
+
+[communication fdcan1]
+protocol: can
+peripheral: FDCAN1
+bootloader: true
+tx_pin: PB9
+rx_pin: PB8
+bitrate: 1000000
+
+[communication uart1]
+protocol: uart
+peripheral: USART1
+bootloader: true
+tx_pin: PA2
+rx_pin: PA3
+bitrate: 250000
+"#;
+        let cfg = parse_bareboot_cfg(cfg_str).expect("Distinct-pin bootloader ports should succeed");
+        assert_eq!(cfg.communication.len(), 2);
+    }
+
+    #[test]
+    fn reject_bootloader_on_master_role() {
+        let cfg_str = r#"
+[board]
+mcu: stm32h503kbu6
+
+[communication spi1]
+protocol: spi
+role: master
+bootloader: true
+sck_pin: PB13
+"#;
+        let err = parse_bareboot_cfg(cfg_str).unwrap_err();
+        assert!(err.contains("bootloader = true"), "got: {err}");
+    }
+
+    #[test]
+    fn reject_async_without_bitrate() {
+        let cfg_str = r#"
+[board]
+mcu: stm32h503kbu6
+
+[communication uart1]
+protocol: uart
+tx_pin: PA2
+rx_pin: PA3
+"#;
+        let err = parse_bareboot_cfg(cfg_str).unwrap_err();
+        assert!(err.contains("bitrate is required"), "got: {err}");
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn shared_spi_bus_distinct_and_duplicate_cs() {
+        let valid = SAMPLE_MINIATA_CFG.replace(
+            "[sensor motor]\ntype: mt6701_ssi\nbus: SPI2",
+            r#"[communication spi2]
+protocol: spi
+peripheral: SPI2
+role: master
+sck_pin: PB13
+miso_pin: PB14
+
+[sensor motor]
+type: mt6701_ssi
+bus: spi2
+cs_pin: !PB12
+
+[sensor joint]
+type: as5047p
+bus: spi2
+cs_pin: !PA15"#,
+        );
+        let cfg = parse_barefoc_cfg(&valid).expect("Distinct CS pins should pass");
+        assert_eq!(cfg.sensor.len(), 2);
+
+        let dup = valid.replace("cs_pin: !PA15", "cs_pin: !PB12");
+        let err = parse_barefoc_cfg(&dup).unwrap_err();
+        assert!(err.contains("duplicate cs_pin"), "got: {err}");
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn runtime_selectable_external_sensor_mask() {
+        let ext = SAMPLE_MINIATA_CFG.replace(
+            "[sensor motor]\ntype: mt6701_ssi\nbus: SPI2",
+            r#"[sensor ext0]
+default: mt6701
+supported: mt6701, as5047p, virtual
+bus: SPI2
+cs_pin: !PA4"#,
+        );
+        let cfg = parse_barefoc_cfg(&ext).expect("Runtime-selectable ext0 should pass");
+        let expected = barefoc_registers::SensorType::Mt6701.bit()
+            | barefoc_registers::SensorType::As5047p.bit()
+            | barefoc_registers::SensorType::Virtual.bit();
+        assert_eq!(cfg.supported_sensors_mask(), expected);
+        assert!(cfg.sensor["ext0"].is_runtime_configurable());
+
+        // External slot omitting `supported:` auto-derives from `bus.protocol`
+        let auto_i2c = SAMPLE_MINIATA_CFG.replace(
+            "[sensor motor]\ntype: mt6701_ssi\nbus: SPI2",
+            "[communication ext_i2c]\nprotocol: i2c\nperipheral: I2C1\nrole: master\nsda: PB7\nscl: PB6\n\n[sensor ext0]\ndefault: tmag5273\nbus: ext_i2c\naddress: 0x35",
+        );
+        let auto_cfg = parse_barefoc_cfg(&auto_i2c).expect("External I2C slot without supported: should auto-derive");
+        let ext0 = &auto_cfg.sensor["ext0"];
+        assert!(ext0.is_runtime_configurable());
+        assert_eq!(
+            ext0.supported_mask(&auto_cfg.communication),
+            barefoc_registers::SensorType::default_mask_for_protocol("i2c")
+        );
+
+        // Transport mismatch must be rejected
+        let bad_i2c_on_spi = SAMPLE_MINIATA_CFG.replace(
+            "[sensor motor]\ntype: mt6701_ssi\nbus: SPI2",
+            "[sensor motor]\ntype: as5600\nbus: SPI2",
+        );
+        let err = parse_barefoc_cfg(&bad_i2c_on_spi).unwrap_err();
+        assert!(err.contains("incompatible with bus"), "got: {err}");
+
+        // Pin-only QEI with bus must be rejected
+        let bad_qei = SAMPLE_MINIATA_CFG.replace(
+            "[sensor motor]\ntype: mt6701_ssi\nbus: SPI2",
+            "[sensor motor]\ntype: qei\nbus: SPI2\npins: PA0, PA1",
+        );
+        let err_qei = parse_barefoc_cfg(&bad_qei).unwrap_err();
+        assert!(err_qei.contains("pin-based"), "got: {err_qei}");
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn reject_defaults_exceeding_safety() {
+        let bad = SAMPLE_MINIATA_CFG.replace("current_limit: 2.0", "current_limit: 6.0");
+        let err = parse_barefoc_cfg(&bad).unwrap_err();
+        assert!(err.contains("exceeds [safety].max_current_a"), "got: {err}");
+    }
+
+    #[test]
+    fn parse_unified_bareboot_cfg() {
+        let cfg_str = r#"
+[board]
+mcu: stm32h503kbu6
+initial_pins: !PA9, ^PB12
+
+[memory]
+flash_origin: 0x08000000
+flash_size: 131072
+app_origin: 0x08004000
+
+[communication i3c2]
+protocol: i3c
+peripheral: I3C2
+bootloader: true
+address: 0x40
+bitrate: 1000000
+
+[bootloader]
+enabled: true
+boot_window_ms: 250
+preserve_nvm: true
+status_led: !PA1
+"#;
+        let cfg = parse_bareboot_cfg(cfg_str).expect("Unified bareboot.cfg");
+        assert_eq!(cfg.board.mcu, "stm32h503kbu6");
+        assert_eq!(cfg.memory.app_origin, Some(0x08004000));
+        assert_eq!(cfg.communication["i3c2"].address, Some(0x40));
+        assert_eq!(cfg.board.initial_pins.len(), 2);
+        assert!(cfg.board.initial_pins[0].inverted);
+        assert_eq!(cfg.bootloader.status_led.as_deref(), Some("!PA1"));
+
+        let serialized = serialize_bareboot_cfg(&cfg).expect("Serialize bareboot.cfg");
+        assert!(serialized.contains("[communication i3c2]"));
+        let reloaded = parse_bareboot_cfg(&serialized).expect("Reload bareboot.cfg");
+        assert_eq!(cfg, reloaded);
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn resolved_initial_pins_auto_derives_and_merges_overrides() {
+        let cfg = parse_barefoc_cfg(SAMPLE_MINIATA_CFG).expect("Valid miniata cfg");
+        let resolved = cfg.resolved_initial_pins();
+        let klipper: Vec<String> = resolved.iter().map(|r| r.spec.to_klipper_string()).collect();
+        assert_eq!(
+            klipper,
+            vec!["!PB15", "!PB1", "!PB0", "!PA7", "!PB5", "!PA9", "!PA8"]
+        );
+        assert!(resolved
+            .iter()
+            .all(|r| matches!(r.source, SafePinSource::Derived(_))));
+
+        let overridden_cfg = SAMPLE_MINIATA_CFG.replace(
+            "mcu: stm32h503kbu6",
+            "mcu: stm32h503kbu6\ninitial_pins: PB15, ^!PC13",
+        );
+        let cfg2 = parse_barefoc_cfg(&overridden_cfg).expect("Overridden cfg");
+        let resolved2 = cfg2.resolved_initial_pins();
+        assert_eq!(resolved2[0].spec.to_klipper_string(), "PB15");
+        assert_eq!(resolved2[0].source, SafePinSource::Explicit);
+        assert_eq!(resolved2.last().unwrap().spec.to_klipper_string(), "^!PC13");
+        assert_eq!(resolved2.last().unwrap().source, SafePinSource::Explicit);
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn infer_bootloader_topology_and_defaults() {
+        let cfg_str = r#"
+[board]
+name: inferred-board
+mcu: stm32h503kbu6
+status_leds: !PA1, PA0
+
+[communication i3c2]
+protocol: i3c
+bootloader: true
+scl_pin: PB3
+sda_pin: PB4
+bitrate: 1000000
+address: 0x40
+
+[safety]
+max_voltage: 12.0
+max_velocity: 1000
+
+[motor_driver]
+type: drv8411a
+high_pwm_pin: PA9, PA8
+low_pwm_pin: PB0, PB15
+
+[sensor s0]
+type: tmag5273
+"#;
+        let cfg = parse_barefoc_cfg(cfg_str).expect("Inferred cfg should parse");
+        assert!(cfg.bootloader.enabled);
+        assert_eq!(cfg.bootloader.mailbox_address, Some(0x2000_7FF8));
+        assert_eq!(cfg.bootloader.status_led.as_deref(), Some("!PA1"));
+        assert_eq!(cfg.memory.app_origin, 0x0800_4000);
+        let gd = cfg.motor_driver.values().next().unwrap();
+        assert_eq!(gd.topology, "h_bridge");
+        assert_eq!(cfg.safety.max_current_a, 5.0);
+        assert_eq!(cfg.safety.temp_limit_mosfet_c, Some(85.0));
+        let expected_rad = 1000.0 * std::f32::consts::TAU / 60.0;
+        assert!((cfg.safety.max_velocity_rad_s - expected_rad).abs() < 1e-3);
+        assert_eq!(cfg.defaults.node_id, 1);
+        assert_eq!(cfg.defaults.pole_pairs, 7);
+        assert_eq!(cfg.defaults.pid_angle_p, 20.0);
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn reject_missing_safety_max_voltage_and_ambiguous_velocity() {
+        let no_safety = r#"
+[board]
+name: no-safety
+mcu: stm32h503kbu6
+
+[motor_driver]
+type: drv8311
+pwm_pin: PB5, PA9, PA8
+
+[sensor motor]
+type: virtual
+"#;
+        let err = parse_barefoc_cfg(no_safety).unwrap_err();
+        assert!(err.contains("safety"), "got: {err}");
+
+        let no_max_v = r#"
+[board]
+name: no-max-v
+mcu: stm32h503kbu6
+
+[safety]
+max_current: 5.0
+
+[motor_driver]
+type: drv8311
+pwm_pin: PB5, PA9, PA8
+
+[sensor motor]
+type: virtual
+"#;
+        let err2 = parse_barefoc_cfg(no_max_v).unwrap_err();
+        assert!(err2.contains("max_voltage"), "got: {err2}");
+
+        let both_vel = r#"
+[board]
+name: both-vel
+mcu: stm32h503kbu6
+
+[safety]
+max_voltage: 12.0
+max_velocity: 1000
+max_velocity_rad: 100.0
+
+[motor_driver]
+type: drv8311
+pwm_pin: PB5, PA9, PA8
+
+[sensor motor]
+type: virtual
+"#;
+        let err3 = parse_barefoc_cfg(both_vel).unwrap_err();
+        assert!(err3.contains("not both"), "got: {err3}");
+    }
+
+    #[cfg(feature = "foc")]
+    fn with_kinematics(blocks: &str) -> String {
+        format!("{SAMPLE_MINIATA_CFG}\n{blocks}\n")
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn named_kinematics_joints_derive_mask_and_sensor_map() {
+        let cfg_str = with_kinematics(
+            r#"[kinematics j0]
+type: 1dof
+motor: 0
+sensor: 0
+
+[kinematics j3]
+type: 1DOF
+motor: 3
+
+[kinematics wrist]
+type: 2dof
+motors: 1, 2
+sensors: 1, 2
+transmission: differential
+diff_matrix: 0.5, 0.5, 0.5, -0.5
+linkage_lengths: 1.0, 2.0, 3.0, 4.0
+"#,
+        );
+        let cfg = parse_barefoc_cfg(&cfg_str).expect("Named joints should parse");
+        assert_eq!(cfg.kinematics.len(), 3);
+        assert_eq!(cfg.kinematics["j0"].joint_type, "1dof");
+        assert_eq!(cfg.kinematics["j3"].effective_transmission(), "linear_gear");
+        assert_eq!(cfg.kinematics["j3"].effective_sensors(), vec![3]);
+        assert_eq!(cfg.kinematics["wrist"].joint_type, "2dof");
+        assert_eq!(cfg.kinematics["wrist"].diff_matrix, [0.5, 0.5, 0.5, -0.5]);
+        assert_eq!(cfg.kinematics["wrist"].linkage_lengths, [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(cfg.kinematics_coupling_mask, 0x04);
+        assert_eq!(cfg.kinematics_sensor_map, [0, 1, 2, 3]);
+
+        let generated = crate::codegen::generate_bsp_rust_code(&cfg);
+        assert!(generated.contains("pub const KINEMATICS_JOINT_COUNT: usize = 3;"));
+        assert!(generated.contains("pub const KINEMATICS_COUPLING_MASK: u8 = 0x04;"));
+        assert!(generated.contains("name: \"wrist\""));
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn reject_overlapping_kinematics_motor_claims() {
+        let cfg_str = with_kinematics(
+            r#"[kinematics j0]
+type: 1dof
+motor: 2
+
+[kinematics wrist]
+type: 2dof
+motors: 1, 2
+"#,
+        );
+        let err = parse_barefoc_cfg(&cfg_str).unwrap_err();
+        assert!(err.contains("motor 2"), "got: {err}");
+        assert!(err.contains("kinematics.j0"), "got: {err}");
+        assert!(err.contains("kinematics.wrist"), "got: {err}");
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn reject_unsupported_2dof_motor_pair() {
+        let cfg_str = with_kinematics(
+            r#"[kinematics wrist]
+type: 2dof
+motors: 0, 3
+"#,
+        );
+        let err = parse_barefoc_cfg(&cfg_str).unwrap_err();
+        assert!(err.contains("unsupported 2dof motor pair (0, 3)"), "got: {err}");
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn serialize_named_kinematics_joints_preserves_names() {
+        let cfg_str = with_kinematics(
+            r#"[kinematics j0]
+type: 1dof
+motor: 0
+
+[kinematics wrist]
+type: 2dof
+motors: 1, 2
+sensors: 2, 1
+"#,
+        );
+        let cfg = parse_barefoc_cfg(&cfg_str).expect("Named joints should parse");
+        let serialized = serialize_barefoc_cfg(&cfg).expect("Serialize cfg");
+        assert!(serialized.contains("[kinematics j0]"));
+        assert!(serialized.contains("[kinematics wrist]"));
+        assert!(serialized.contains("sensors: 2, 1"));
+        let reloaded = parse_barefoc_cfg(&serialized).expect("Reload cfg");
+        assert_eq!(cfg, reloaded);
+        assert_eq!(cfg.kinematics_sensor_map, [0, 2, 1, 3]);
+    }
+
+    #[cfg(feature = "foc")]
+    const MINIATA_UART_BLOCK: &str = "[communication uart1]\nprotocol: uart\nbootloader: true\ntx_pin: PB6\nrx_pin: PB7\nbitrate: 250000";
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn vbus_adc_peripheral_is_auto_assigned_from_mcu_and_pin() {
+        let cfg_str = SAMPLE_MINIATA_CFG.replace(
+            "mcu: stm32h503kbu6",
+            "mcu: stm32h503kbu6\nvbus_adc_pin: PB1",
+        );
+        let cfg = parse_barefoc_cfg(&cfg_str).expect("Auto-assigned ADC cfg");
+        assert_eq!(cfg.board.vbus_adc_peripheral.as_deref(), Some("ADC1"));
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn vbus_adc_peripheral_explicit_override_and_invalid_pin_error() {
+        let explicit = SAMPLE_MINIATA_CFG.replace(
+            "mcu: stm32h503kbu6",
+            "mcu: stm32h503kbu6\nvbus_adc_pin: PB1\nvbus_adc_peripheral: adc1",
+        );
+        let cfg = parse_barefoc_cfg(&explicit).expect("Explicit ADC override");
+        assert_eq!(cfg.board.vbus_adc_peripheral.as_deref(), Some("ADC1"));
+
+        let invalid = SAMPLE_MINIATA_CFG.replace(
+            "mcu: stm32h503kbu6",
+            "mcu: stm32h503kbu6\nvbus_adc_pin: PA15",
+        );
+        let err = parse_barefoc_cfg(&invalid).unwrap_err();
+        assert!(err.contains("no ADC capability"), "got: {err}");
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn communication_peripheral_disambiguates_by_protocol_and_mcu() {
+        let i3c = SAMPLE_MINIATA_CFG.replace(
+            MINIATA_UART_BLOCK,
+            "[communication host_bus]\nprotocol: i3c\nbootloader: true\nscl_pin: PB3\nsda_pin: PB4\nbitrate: 1000000\naddress: 0x40",
+        );
+        let cfg = parse_barefoc_cfg(&i3c).expect("I3C bus config");
+        assert_eq!(cfg.communication["host_bus"].peripheral.as_deref(), Some("I3C2"));
+
+        let i2c = SAMPLE_MINIATA_CFG.replace(
+            MINIATA_UART_BLOCK,
+            "[communication host_bus]\nprotocol: i2c\nbootloader: true\nscl_pin: PB3\nsda_pin: PB4\naddress: 0x40",
+        );
+        let cfg = parse_barefoc_cfg(&i2c).expect("I2C bus config");
+        assert_eq!(cfg.communication["host_bus"].peripheral.as_deref(), Some("I2C2"));
+
+        let rp = SAMPLE_MINIATA_CFG
+            .replace("mcu: stm32h503kbu6", "mcu: rp2350")
+            .replace("[sensor motor]\ntype: mt6701_ssi\nbus: SPI2", "[sensor motor]\ntype: virtual")
+            .replace(
+                MINIATA_UART_BLOCK,
+                "[communication console_link]\nprotocol: uart\nbootloader: true\ntx_pin: GP0\nrx_pin: GP1\nbitrate: 250000",
+            );
+        let cfg = parse_barefoc_cfg(&rp).expect("RP2350 UART config");
+        assert_eq!(
+            cfg.communication["console_link"].peripheral.as_deref(),
+            Some("UART0")
+        );
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn dynamic_comm_irqs_follow_resolved_peripheral() {
+        let cfg_str = SAMPLE_MINIATA_CFG.replace(
+            MINIATA_UART_BLOCK,
+            "[communication host_bus]\nprotocol: i2c\nbootloader: true\nscl_pin: PB3\nsda_pin: PB4\naddress: 0x40",
+        );
+        let cfg = parse_barefoc_cfg(&cfg_str).expect("I2C2 config");
+        let code = crate::codegen::generate_bsp_rust_code(&cfg);
+        assert!(code.contains("bind_interrupts!"), "missing dynamic CommIrqs");
+        assert!(code.contains("I2C2_EV"), "missing I2C2 interrupt binding");
+        assert!(code.contains("I2C2_ER"), "missing I2C2 error interrupt binding");
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn strict_sensor_bus_validation_rejects_typos() {
+        let typo = SAMPLE_MINIATA_CFG.replace("bus: SPI2", "bus: I2C9_TYPO");
+        let err = parse_barefoc_cfg(&typo).unwrap_err();
+        assert!(err.contains("unknown bus"), "got: {err}");
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn missing_protocol_is_rejected_by_both_parsers() {
+        let no_protocol = SAMPLE_MINIATA_CFG.replace(MINIATA_UART_BLOCK, "[communication host_bus]\nbootloader: true\ntx_pin: PB6\nrx_pin: PB7\nbitrate: 250000");
+        let err = parse_barefoc_cfg(&no_protocol).unwrap_err();
+        assert!(err.contains("'protocol' is required"), "got: {err}");
+        let err2 = parse_bareboot_cfg(&no_protocol).unwrap_err();
+        assert!(err2.contains("'protocol' is required"), "got: {err2}");
+    }
