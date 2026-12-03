@@ -705,15 +705,51 @@ motors: 1, 2
 
     #[cfg(feature = "foc")]
     #[test]
-    fn reject_unsupported_2dof_motor_pair() {
+    fn non_adjacent_2dof_motor_pairs_derive_expected_masks() {
+        // Right lower leg: (0, 2) 2-DOF ankle + 1-DOF toe on motor 1 -> 0x08
         let cfg_str = with_kinematics(
-            r#"[kinematics wrist]
+            r#"[kinematics ankle]
 type: 2dof
-motors: 0, 3
+motors: 0, 2
+sensors: 0, 2
+
+[kinematics toe]
+type: 1dof
+motor: 1
+sensor: 1
 "#,
         );
-        let err = parse_barefoc_cfg(&cfg_str).unwrap_err();
-        assert!(err.contains("unsupported 2dof motor pair (0, 3)"), "got: {err}");
+        let cfg = parse_barefoc_cfg(&cfg_str).expect("Non-adjacent (0, 2) + 1-DOF toe should parse");
+        assert_eq!(cfg.kinematics_coupling_mask, 0x08);
+        assert_eq!(cfg.kinematics_sensor_map, [0, 1, 2, 3]);
+
+        // Simultaneous non-adjacent pairs: (0, 3) -> 0x10 and (1, 2) -> 0x04 => 0x14
+        let cfg_str2 = with_kinematics(
+            r#"[kinematics pair_a]
+type: 2dof
+motors: 0, 3
+
+[kinematics pair_b]
+type: 2dof
+motors: 1, 2
+"#,
+        );
+        let cfg2 = parse_barefoc_cfg(&cfg_str2).expect("(0, 3) + (1, 2) should parse");
+        assert_eq!(cfg2.kinematics_coupling_mask, 0x14);
+
+        // (0, 2) -> 0x08 and (1, 3) -> 0x20 => 0x28
+        let cfg_str3 = with_kinematics(
+            r#"[kinematics pair_a]
+type: 2dof
+motors: 2, 0
+
+[kinematics pair_b]
+type: 2dof
+motors: 3, 1
+"#,
+        );
+        let cfg3 = parse_barefoc_cfg(&cfg_str3).expect("Unordered (2, 0) + (3, 1) should parse");
+        assert_eq!(cfg3.kinematics_coupling_mask, 0x28);
     }
 
     #[cfg(feature = "foc")]

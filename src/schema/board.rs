@@ -874,6 +874,9 @@ fn coupling_bit_for_pair(pair: (u8, u8)) -> Option<u8> {
         (0, 1) => Some(0x01),
         (2, 3) => Some(0x02),
         (1, 2) => Some(0x04),
+        (0, 2) => Some(0x08),
+        (0, 3) => Some(0x10),
+        (1, 3) => Some(0x20),
         _ => None,
     }
 }
@@ -950,7 +953,7 @@ pub fn validate_kinematics(
             let (a, b) = (pair[0], pair[1]);
             if coupling_bit_for_pair((a, b)).is_none() {
                 return Err(format!(
-                    "{section}: unsupported 2dof motor pair ({a}, {b}); supported pairs are (0,1), (2,3), (1,2)"
+                    "{section}: unsupported 2dof motor pair ({a}, {b}); expected distinct indices in 0..=3"
                 ));
             }
             pair.to_vec()
@@ -969,8 +972,9 @@ pub fn validate_kinematics(
 
 /// Derives the runtime coupling bitmask and sensor map from validated named joints.
 ///
-/// See `design.md` section 2: `sensor_map[m] = s` for every claimed motor, and
-/// `2dof` pairs set bits `0x01` (0,1), `0x02` (2,3), or `0x04` (1,2).
+/// `sensor_map[m] = s` for every claimed motor, and `2dof` pairs set bits
+/// `0x01` `(0,1)`, `0x02` `(2,3)`, `0x04` `(1,2)`, `0x08` `(0,2)`,
+/// `0x10` `(0,3)`, or `0x20` `(1,3)`.
 pub fn derive_coupling_mask_and_sensor_map(
     joints: &BTreeMap<String, KinematicsJointConfig>,
 ) -> (u8, [u8; 4]) {
