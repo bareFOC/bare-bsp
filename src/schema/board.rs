@@ -225,8 +225,12 @@ pub struct BoardInfo {
     pub family: String,
     #[serde(default)]
     pub system_clock_hz: u32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub status_leds: Vec<PinSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub universal_led: Option<PinSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_led: Option<PinSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comm_led: Option<PinSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub initial_pins: Vec<PinSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -238,6 +242,33 @@ pub struct BoardInfo {
 }
 
 impl BoardInfo {
+    /// Returns the configured indicator LEDs as `(field_name, &PinSpec)` pairs.
+    pub fn status_led_entries(&self) -> [(&'static str, Option<&PinSpec>); 3] {
+        [
+            ("universal_led", self.universal_led.as_ref()),
+            ("power_led", self.power_led.as_ref()),
+            ("comm_led", self.comm_led.as_ref()),
+        ]
+    }
+
+    /// Validates that `universal_led`, `power_led`, and `comm_led` do not share a GPIO pin.
+    pub fn validate_status_leds(&self) -> Result<(), String> {
+        let mut seen: BTreeMap<String, &'static str> = BTreeMap::new();
+        for (field, spec_opt) in self.status_led_entries() {
+            let Some(spec) = spec_opt else { continue };
+            let pin = spec.as_pin_name().to_ascii_uppercase();
+            if pin.is_empty() {
+                return Err(format!("[board].{field} has an empty pin name"));
+            }
+            if let Some(prev) = seen.insert(pin.clone(), field) {
+                return Err(format!(
+                    "Pin conflict: GPIO pin {pin} in [board].{field} is already claimed by [board].{prev}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Infers `family` and `system_clock_hz` from `mcu` when omitted in TOML.
     pub fn apply_mcu_defaults(&mut self) {
         let mcu_lower = self.mcu.to_ascii_lowercase();
@@ -439,6 +470,46 @@ pub fn validate_communication_ports(
     Ok(())
 }
 
+/// Validates `[board]` status indicator LEDs for internal duplicates and conflicts with
+/// `[board].vbus_adc_pin` or `[communication.*]` pins.
+pub fn validate_board_pins(
+    board: &BoardInfo,
+    ports: &BTreeMap<String, CommunicationPortConfig>,
+) -> Result<(), String> {
+    board.validate_status_leds()?;
+
+    let mut claimed: BTreeMap<String, String> = BTreeMap::new();
+    for (field, spec_opt) in board.status_led_entries() {
+        if let Some(spec) = spec_opt {
+            claimed.insert(spec.as_pin_name().to_ascii_uppercase(), format!("[board].{field}"));
+        }
+    }
+    if let Some(vbus) = &board.vbus_adc_pin {
+        let pin = vbus.as_pin_name().to_ascii_uppercase();
+        if !pin.is_empty() {
+            if let Some(prev) = claimed.insert(pin.clone(), "[board].vbus_adc_pin".to_string()) {
+                return Err(format!(
+                    "Pin conflict: GPIO pin {pin} in [board].vbus_adc_pin is already claimed by {prev}"
+                ));
+            }
+        }
+    }
+    for (port_name, port) in ports {
+        for (field_name, pin_spec) in port.pins() {
+            let pin = pin_spec.as_pin_name().to_ascii_uppercase();
+            if pin.is_empty() {
+                continue;
+            }
+            if let Some(prev) = claimed.get(&pin) {
+                return Err(format!(
+                    "Pin conflict: GPIO pin {pin} ({field_name}) in [communication.{port_name}] is already claimed by {prev}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct RawBootloaderConfig {
     #[serde(default)]
@@ -447,8 +518,6 @@ pub(super) struct RawBootloaderConfig {
     pub boot_window_ms: u32,
     #[serde(default = "default_true")]
     pub preserve_nvm: bool,
-    #[serde(default)]
-    pub status_led: Option<String>,
     #[serde(default)]
     pub mailbox_address: Option<u32>,
     #[serde(default)]
@@ -461,7 +530,6 @@ impl Default for RawBootloaderConfig {
             enabled: None,
             boot_window_ms: default_boot_window(),
             preserve_nvm: true,
-            status_led: None,
             mailbox_address: None,
             mailbox_magic: None,
         }
@@ -471,15 +539,12 @@ impl Default for RawBootloaderConfig {
 impl RawBootloaderConfig {
     pub(super) fn resolve(
         self,
-        board: &BoardInfo,
+        _board: &BoardInfo,
         communication: &BTreeMap<String, CommunicationPortConfig>,
     ) -> BootloaderConfig {
         let enabled = self
             .enabled
             .unwrap_or_else(|| communication.values().any(|p| p.bootloader));
-        let status_led = self
-            .status_led
-            .or_else(|| board.status_leds.first().map(|p| p.to_klipper_string()));
         let mailbox_magic = if enabled {
             self.mailbox_magic.or(Some(0x5984_E3FA_6CA1_589B))
         } else {
@@ -489,7 +554,6 @@ impl RawBootloaderConfig {
             enabled,
             boot_window_ms: self.boot_window_ms,
             preserve_nvm: self.preserve_nvm,
-            status_led,
             mailbox_address: self.mailbox_address,
             mailbox_magic,
         }
@@ -505,8 +569,6 @@ pub struct BootloaderConfig {
     #[serde(default = "default_true")]
     pub preserve_nvm: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status_led: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailbox_address: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailbox_magic: Option<u64>,
@@ -518,7 +580,6 @@ impl Default for BootloaderConfig {
             enabled: true,
             boot_window_ms: default_boot_window(),
             preserve_nvm: true,
-            status_led: None,
             mailbox_address: Some(0x2000_7FF8),
             mailbox_magic: Some(0x5984_E3FA_6CA1_589B),
         }

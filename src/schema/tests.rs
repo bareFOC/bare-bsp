@@ -127,7 +127,7 @@ firmware_bin: firmware_miniata.bin
 name: test-board # inline comment
 description: Motor Driver, Rev 2 ; comma in description
 mcu: stm32g431cbu6
-status_leds: PC6
+universal_led: PC6
 
 [communication fdcan1]
 protocol: can
@@ -159,8 +159,9 @@ cs_pin: !PA4
         let cfg = parse_barefoc_cfg(cfg_str).expect("Klipper features should parse");
         assert_eq!(cfg.board.name, "test-board");
         assert_eq!(cfg.board.description, "Motor Driver, Rev 2");
-        assert_eq!(cfg.board.status_leds.len(), 1);
-        assert_eq!(cfg.board.status_leds[0].pin, "PC6");
+        assert_eq!(cfg.board.universal_led.as_ref().map(|p| p.pin.as_str()), Some("PC6"));
+        assert!(cfg.board.power_led.is_none());
+        assert!(cfg.board.comm_led.is_none());
         assert!(cfg.communication["fdcan1"].bootloader);
         assert!(!cfg.bootloader.enabled);
         let gd = cfg.motor_driver.values().next().unwrap();
@@ -461,6 +462,8 @@ cs_pin: !PA4"#,
         let cfg_str = r#"
 [board]
 mcu: stm32h503kbu6
+universal_led: !PA1
+comm_led: !PA0
 initial_pins: !PA9, ^PB12
 
 [memory]
@@ -479,7 +482,6 @@ bitrate: 1000000
 enabled: true
 boot_window_ms: 250
 preserve_nvm: true
-status_led: !PA1
 "#;
         let cfg = parse_bareboot_cfg(cfg_str).expect("Unified bareboot.cfg");
         assert_eq!(cfg.board.mcu, "stm32h503kbu6");
@@ -487,7 +489,14 @@ status_led: !PA1
         assert_eq!(cfg.communication["i3c2"].address, Some(0x40));
         assert_eq!(cfg.board.initial_pins.len(), 2);
         assert!(cfg.board.initial_pins[0].inverted);
-        assert_eq!(cfg.bootloader.status_led.as_deref(), Some("!PA1"));
+        assert_eq!(
+            cfg.board.universal_led.as_ref().map(|p| p.to_klipper_string()),
+            Some("!PA1".to_string())
+        );
+        assert_eq!(
+            cfg.board.comm_led.as_ref().map(|p| p.to_klipper_string()),
+            Some("!PA0".to_string())
+        );
 
         let serialized = serialize_bareboot_cfg(&cfg).expect("Serialize bareboot.cfg");
         assert!(serialized.contains("[communication i3c2]"));
@@ -528,7 +537,8 @@ status_led: !PA1
 [board]
 name: inferred-board
 mcu: stm32h503kbu6
-status_leds: !PA1, PA0
+universal_led: !PA1
+comm_led: !PA0
 
 [communication i3c2]
 protocol: i3c
@@ -553,7 +563,14 @@ type: tmag5273
         let cfg = parse_barefoc_cfg(cfg_str).expect("Inferred cfg should parse");
         assert!(cfg.bootloader.enabled);
         assert_eq!(cfg.bootloader.mailbox_address, Some(0x2000_7FF8));
-        assert_eq!(cfg.bootloader.status_led.as_deref(), Some("!PA1"));
+        assert_eq!(
+            cfg.board.universal_led.as_ref().map(|p| p.to_klipper_string()),
+            Some("!PA1".to_string())
+        );
+        assert_eq!(
+            cfg.board.comm_led.as_ref().map(|p| p.to_klipper_string()),
+            Some("!PA0".to_string())
+        );
         assert_eq!(cfg.memory.app_origin, 0x0800_4000);
         let gd = cfg.motor_driver.values().next().unwrap();
         assert_eq!(gd.topology, "h_bridge");
@@ -816,4 +833,30 @@ sensors: 2, 1
         assert!(err.contains("'protocol' is required"), "got: {err}");
         let err2 = parse_bareboot_cfg(&no_protocol).unwrap_err();
         assert!(err2.contains("'protocol' is required"), "got: {err2}");
+    }
+
+    #[test]
+    fn reject_duplicate_status_indicator_pins() {
+        let dup_leds = r#"
+[board]
+mcu: stm32h503kbu6
+universal_led: !PA1
+comm_led: PA1
+"#;
+        let err = parse_bareboot_cfg(dup_leds).unwrap_err();
+        assert!(err.contains("Pin conflict"), "got: {err}");
+
+        let conflict_comm = r#"
+[board]
+mcu: stm32h503kbu6
+comm_led: PB3
+
+[communication host]
+protocol: i2c
+peripheral: I2C2
+scl_pin: PB3
+sda_pin: PB4
+"#;
+        let err2 = parse_bareboot_cfg(conflict_comm).unwrap_err();
+        assert!(err2.contains("Pin conflict"), "got: {err2}");
     }

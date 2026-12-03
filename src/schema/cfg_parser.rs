@@ -1,4 +1,6 @@
-use super::board::{validate_communication_ports, BarebootCfgConfig, RawBarebootCfgConfig};
+use super::board::{
+    validate_board_pins, validate_communication_ports, BarebootCfgConfig, RawBarebootCfgConfig,
+};
 #[cfg(feature = "foc")]
 use super::board::{
     derive_coupling_mask_and_sensor_map, validate_kinematics, validate_safety_and_defaults,
@@ -39,8 +41,7 @@ fn strip_cfg_comment(line: &str) -> &str {
 fn is_cfg_list_key(key: &str) -> bool {
     matches!(
         key,
-        "status_leds"
-            | "initial_pins"
+        "initial_pins"
             | "high_pwm_pin"
             | "low_pwm_pin"
             | "pwm_pin"
@@ -442,6 +443,7 @@ pub fn parse_barefoc_cfg(cfg_str: &str) -> Result<BarefocBoardConfig, String> {
     let safety = SafetyLimits::from_raw(raw.safety)?;
 
     validate_communication_ports(&raw.communication)?;
+    validate_board_pins(&raw.board, &raw.communication)?;
     solve_communication_peripherals(&raw.board.mcu, &mut raw.communication)?;
     resolve_vbus_adc(&mut raw.board)?;
     validate_sensors(&raw.sensor, &raw.communication, &raw.board.mcu)?;
@@ -601,6 +603,7 @@ pub fn parse_bareboot_cfg(cfg_str: &str) -> Result<BarebootCfgConfig, String> {
         .map_err(|e| format!("Failed to decode bareboot.cfg: {e}"))?;
     raw.board.apply_mcu_defaults();
     validate_communication_ports(&raw.communication)?;
+    validate_board_pins(&raw.board, &raw.communication)?;
     solve_communication_peripherals(&raw.board.mcu, &mut raw.communication)?;
     let mut bootloader = raw.bootloader.resolve(&raw.board, &raw.communication);
     let derived_mem = MemoryLayout::derive(&raw.board, &bootloader, &raw.memory);

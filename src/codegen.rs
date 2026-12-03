@@ -146,19 +146,27 @@ pub fn generate_bsp_rust_code(board: &BarefocBoardConfig) -> String {
         "pub const VBUS_DIVIDER_SCALE: f32 = {:.6}f32;\n",
         board.board.vbus_divider_scale.unwrap_or(1.0)
     ));
-    code.push_str("pub const PIN_STATUS_LEDS: &[PinMeta] = &[\n");
-    for p in &board.board.status_leds {
-        let pull = match p.pull {
-            PinPull::None => "PinPull::None",
-            PinPull::Up => "PinPull::Up",
-            PinPull::Down => "PinPull::Down",
-        };
-        code.push_str(&format!(
-            "    PinMeta {{ name: \"{}\", inverted: {}, pull: {} }},\n",
-            p.pin, p.inverted, pull
-        ));
+    fn emit_opt_pin_meta(code: &mut String, const_name: &str, pin: Option<&PinSpec>) {
+        match pin {
+            Some(p) => {
+                let pull = match p.pull {
+                    PinPull::None => "PinPull::None",
+                    PinPull::Up => "PinPull::Up",
+                    PinPull::Down => "PinPull::Down",
+                };
+                code.push_str(&format!(
+                    "pub const {const_name}: Option<PinMeta> = Some(PinMeta {{ name: \"{}\", inverted: {}, pull: {} }});\n",
+                    p.pin, p.inverted, pull
+                ));
+            }
+            None => {
+                code.push_str(&format!("pub const {const_name}: Option<PinMeta> = None;\n"));
+            }
+        }
     }
-    code.push_str("];\n");
+    emit_opt_pin_meta(&mut code, "PIN_UNIVERSAL_LED", board.board.universal_led.as_ref());
+    emit_opt_pin_meta(&mut code, "PIN_POWER_LED", board.board.power_led.as_ref());
+    emit_opt_pin_meta(&mut code, "PIN_COMM_LED", board.board.comm_led.as_ref());
 
     // Memory Layout
     code.push_str(&format!("pub const FLASH_ORIGIN: u32 = 0x{:08X};\n", board.memory.flash_origin));
@@ -675,14 +683,14 @@ fn emit_embassy_rp_bindings(code: &mut String, board: &BarefocBoardConfig) {
     code.push_str("    use embassy_rp::peripherals;\n");
     code.push_str("    use embassy_rp::Peri;\n\n");
 
-    if !board.board.status_leds.is_empty() {
-        code.push_str("    pub struct StatusLedPeripherals {\n");
-        for (i, led) in board.board.status_leds.iter().enumerate() {
+    code.push_str("    pub struct StatusLedPeripherals {\n");
+    for (field, led_opt) in board.board.status_led_entries() {
+        if let Some(led) = led_opt {
             let pid = rp_pin_ident(&led.pin);
-            code.push_str(&format!("        pub led_{i}: Peri<'static, peripherals::{pid}>,\n"));
+            code.push_str(&format!("        pub {field}: Peri<'static, peripherals::{pid}>,\n"));
         }
-        code.push_str("    }\n\n");
     }
+    code.push_str("    }\n\n");
 
     if let Some((_, gd)) = board.motor_driver.iter().next() {
         code.push_str("    pub struct MotorDriverPeripherals {\n");
@@ -835,37 +843,94 @@ fn emit_embassy_stm32_bindings(
         }
     }
 
-    // Status LED Peripherals
-    code.push_str(&format!("    pub const STATUS_LED_COUNT: usize = {};\n", board.board.status_leds.len()));
-    if !board.board.status_leds.is_empty() {
-        code.push_str("    pub struct StatusLedPeripherals {\n");
-        for (i, p) in board.board.status_leds.iter().enumerate() {
-            let pin = sanitize_ident(&p.pin);
-            code.push_str(&format!("        pub led{i}: Peri<'static, peripherals::{pin}>,\n"));
-        }
-        code.push_str("    }\n\n");
-        code.push_str("    macro_rules! take_status_led_peripherals {\n");
-        code.push_str("        ($p:expr) => {\n");
-        code.push_str("            $crate::bsp::embassy_bsp::StatusLedPeripherals {\n");
-        for (i, p) in board.board.status_leds.iter().enumerate() {
-            let pin = sanitize_ident(&p.pin);
-            code.push_str(&format!("                led{i}: $p.{pin},\n"));
-        }
-        code.push_str("            }\n");
-        code.push_str("        };\n");
-        code.push_str("    }\n");
-        code.push_str("    pub(crate) use take_status_led_peripherals;\n\n");
+    // Status Indicator LEDs
+    code.push_str(
+        "    pub struct StatusLed<const ACTIVE_LOW: bool> {\n\
+         \x20       pin: embassy_stm32::gpio::Output<'static>,\n\
+         \x20   }\n\n\
+         \x20   impl<const ACTIVE_LOW: bool> StatusLed<ACTIVE_LOW> {\n\
+         \x20       #[inline(always)]\n\
+         \x20       pub fn new(pin: embassy_stm32::gpio::Output<'static>) -> Self {\n\
+         \x20           Self { pin }\n\
+         \x20       }\n\
+         \x20       #[inline(always)]\n\
+         \x20       pub fn set_on(&mut self) {\n\
+         \x20           if ACTIVE_LOW { self.pin.set_low(); } else { self.pin.set_high(); }\n\
+         \x20       }\n\
+         \x20       #[inline(always)]\n\
+         \x20       pub fn set_off(&mut self) {\n\
+         \x20           if ACTIVE_LOW { self.pin.set_high(); } else { self.pin.set_low(); }\n\
+         \x20       }\n\
+         \x20       #[inline(always)]\n\
+         \x20       pub fn set(&mut self, on: bool) {\n\
+         \x20           if on { self.set_on(); } else { self.set_off(); }\n\
+         \x20       }\n\
+         \x20       #[inline(always)]\n\
+         \x20       pub fn toggle(&mut self) {\n\
+         \x20           self.pin.toggle();\n\
+         \x20       }\n\
+         \x20   }\n\n",
+    );
+
+    for (type_name, led_opt) in [
+        ("UniversalLed", board.board.universal_led.as_ref()),
+        ("PowerLed", board.board.power_led.as_ref()),
+        ("CommLed", board.board.comm_led.as_ref()),
+    ] {
+        let active_low = led_opt.map(|p| p.inverted).unwrap_or(false);
+        code.push_str(&format!("    pub type {type_name} = StatusLed<{active_low}>;\n"));
     }
-    code.push_str("    macro_rules! take_status_led_pair {\n");
+    code.push('\n');
+
+    code.push_str("    pub struct StatusLedPeripherals {\n");
+    for (field, led_opt) in board.board.status_led_entries() {
+        if let Some(p) = led_opt {
+            let pin = sanitize_ident(&p.pin);
+            code.push_str(&format!("        pub {field}: Peri<'static, peripherals::{pin}>,\n"));
+        }
+    }
+    code.push_str("    }\n\n");
+
+    code.push_str("    macro_rules! take_status_led_peripherals {\n");
+    code.push_str("        ($p:expr) => {\n");
+    code.push_str("            $crate::bsp::embassy_bsp::StatusLedPeripherals {\n");
+    for (field, led_opt) in board.board.status_led_entries() {
+        if let Some(p) = led_opt {
+            let pin = sanitize_ident(&p.pin);
+            code.push_str(&format!("                {field}: $p.{pin},\n"));
+        }
+    }
+    code.push_str("            }\n");
+    code.push_str("        };\n");
+    code.push_str("    }\n");
+    code.push_str("    pub(crate) use take_status_led_peripherals;\n\n");
+
+    code.push_str("    macro_rules! take_status_indicators {\n");
     code.push_str("        ($leds:expr) => {{\n");
-    match board.board.status_leds.len() {
-        0 => code.push_str("            (None::<embassy_stm32::gpio::Output<'static>>, None::<embassy_stm32::gpio::Output<'static>>)\n"),
-        1 => code.push_str("            (Some(embassy_stm32::gpio::Output::new($leds.led0, embassy_stm32::gpio::Level::High, embassy_stm32::gpio::Speed::Low)), None::<embassy_stm32::gpio::Output<'static>>)\n"),
-        _ => code.push_str("            (Some(embassy_stm32::gpio::Output::new($leds.led0, embassy_stm32::gpio::Level::High, embassy_stm32::gpio::Speed::Low)), Some(embassy_stm32::gpio::Output::new($leds.led1, embassy_stm32::gpio::Level::Low, embassy_stm32::gpio::Speed::Low)))\n"),
+    code.push_str("            let _leds = $leds;\n");
+    code.push_str("            (\n");
+    for ((field, led_opt), type_name) in board
+        .board
+        .status_led_entries()
+        .into_iter()
+        .zip(["UniversalLed", "PowerLed", "CommLed"])
+    {
+        match led_opt {
+            Some(p) => {
+                let init_level = if p.inverted { "High" } else { "Low" };
+                code.push_str(&format!(
+                    "                Some($crate::bsp::embassy_bsp::{type_name}::new(embassy_stm32::gpio::Output::new(_leds.{field}, embassy_stm32::gpio::Level::{init_level}, embassy_stm32::gpio::Speed::Low))),\n"
+                ));
+            }
+            None => {
+                code.push_str(&format!("                None::<$crate::bsp::embassy_bsp::{type_name}>,\n"));
+            }
+        }
     }
+    code.push_str("            )\n");
     code.push_str("        }};\n");
     code.push_str("    }\n");
-    code.push_str("    pub(crate) use take_status_led_pair;\n\n");
+    code.push_str("    pub(crate) use take_status_indicators;\n\n");
 
     // VBUS ADC Peripherals
     if let (Some(adc_peri), Some(adc_pin)) = (
@@ -1774,7 +1839,7 @@ mod tests {
 [board]
 name: pico2-foc
 mcu: rp2350
-status_leds: GP25
+universal_led: GP25
 
 [communication host]
 protocol: uart
@@ -1957,7 +2022,7 @@ cs_pin: !PA15
 [board]
 name: dc1-test
 mcu: stm32h503kbu6
-status_leds: PA0
+universal_led: PA0
 vbus_adc_pin: PB1
 
 [safety]
@@ -1998,7 +2063,7 @@ motor: 0
 [board]
 name: dc2-test
 mcu: stm32h503kbu6
-status_leds: PA0
+universal_led: PA0
 vbus_adc_pin: PB1
 
 [safety]
@@ -2043,7 +2108,7 @@ motor: 0
 [board]
 name: dc3-test
 mcu: stm32h503kbu6
-status_leds: PA0
+universal_led: PA0
 vbus_adc_pin: PB1
 
 [safety]
@@ -2089,7 +2154,7 @@ motor: 0
 [board]
 name: multi-test
 mcu: stm32h503kbu6
-status_leds: PA0
+universal_led: PA0
 vbus_adc_pin: PB1
 
 [safety]
