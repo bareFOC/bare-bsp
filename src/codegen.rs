@@ -611,7 +611,7 @@ fn select_sensor_i2c_bus(board: &BarefocBoardConfig) -> Option<&CommunicationPor
 /// Emits a dynamic `bind_interrupts!` `CommIrqs` struct for the resolved peripheral.
 ///
 /// Supports any auto-resolved instance: `FDCANx`, `CANx`, `I2Cx`, `I3Cx`, `USARTx`, `UARTx`, `LPUARTx`.
-fn emit_comm_irqs(code: &mut String, protocol: &str, peripheral: Option<&str>) {
+fn emit_comm_irqs(code: &mut String, protocol: &str, peripheral: Option<&str>, is_h_bridge: bool) {
     let _ = protocol;
     code.push_str("    embassy_stm32::bind_interrupts!(pub struct CommIrqs {\n");
     if let Some(p) = peripheral {
@@ -622,8 +622,10 @@ fn emit_comm_irqs(code: &mut String, protocol: &str, peripheral: Option<&str>) {
                 code.push_str(&format!("        {p}_IT0 => embassy_stm32::can::IT0InterruptHandler<peripherals::{p}>;\n"));
                 code.push_str(&format!("        {p}_IT1 => embassy_stm32::can::IT1InterruptHandler<peripherals::{p}>;\n"));
             } else if p.starts_with("I2C") {
-                code.push_str(&format!("        {p}_EV => embassy_stm32::i2c::EventInterruptHandler<peripherals::{p}>;\n"));
-                code.push_str(&format!("        {p}_ER => embassy_stm32::i2c::ErrorInterruptHandler<peripherals::{p}>;\n"));
+                if !is_h_bridge {
+                    code.push_str(&format!("        {p}_EV => embassy_stm32::i2c::EventInterruptHandler<peripherals::{p}>;\n"));
+                    code.push_str(&format!("        {p}_ER => embassy_stm32::i2c::ErrorInterruptHandler<peripherals::{p}>;\n"));
+                }
             } else if p.starts_with("I3C") {
                 // embassy-stm32 has no i3c::*InterruptHandler; I3C targets bind
                 // their own `#[interrupt] I3Cn_EV/ER` handlers in the runner.
@@ -737,7 +739,8 @@ fn emit_embassy_stm32_bindings(
 
         // Dynamic CommIrqs: emit interrupt bindings for ANY resolved peripheral
         // (FDCANx, CANx, I2Cx, I3Cx, USARTx/UARTx, ...). No hardcoded list.
-        emit_comm_irqs(code, &transport, comm_bus.as_deref());
+        let is_h_bridge = !board.motor_drivers_by_topology("h_bridge").is_empty();
+        emit_comm_irqs(code, &transport, comm_bus.as_deref(), is_h_bridge);
 
         if let Some(comm_bus) = comm_bus.as_deref() {
             if let (Some(tx), Some(rx)) = (
