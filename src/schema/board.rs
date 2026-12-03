@@ -600,6 +600,8 @@ mod foc_board_types {
 
     fn default_max_voltage_v() -> f32 { 24.0 }
     fn default_max_current_a() -> f32 { 5.0 }
+    fn default_calib_max_current_a() -> f32 { 0.5 }
+    fn default_calib_max_voltage_v() -> f32 { 4.2 }
     fn default_max_velocity_rad_s() -> f32 { 200.0 }
     fn default_temp_limit_mosfet_c() -> f32 { 85.0 }
 
@@ -636,6 +638,10 @@ mod foc_board_types {
         pub max_angle_jump_rad: Option<f32>,
         #[serde(default)]
         pub max_enable_step_rad: Option<f32>,
+        #[serde(default, alias = "homing_current_limit")]
+        pub calib_max_current: Option<f32>,
+        #[serde(default, alias = "homing_voltage_limit")]
+        pub calib_max_voltage: Option<f32>,
     }
 
     /// Hard PCB safety ceilings and fault trip thresholds (`[safety]`).
@@ -669,6 +675,10 @@ mod foc_board_types {
     pub max_angle_jump_rad: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_enable_step_rad: Option<f32>,
+    #[serde(rename = "calib_max_current", default = "default_calib_max_current_a")]
+    pub calib_max_current_a: f32,
+    #[serde(rename = "calib_max_voltage", default = "default_calib_max_voltage_v")]
+    pub calib_max_voltage_v: f32,
 }
 
 impl SafetyLimits {
@@ -689,6 +699,39 @@ impl SafetyLimits {
                 );
             }
         };
+        let max_current_a = s.max_current.unwrap_or_else(default_max_current_a);
+        let calib_max_current_a = match s.calib_max_current {
+            Some(v) if v.is_finite() && v > 0.0 => {
+                if v > max_current_a {
+                    return Err(format!(
+                        "[safety].calib_max_current ({v}) exceeds [safety].max_current ({max_current_a})"
+                    ));
+                }
+                v
+            }
+            Some(v) => {
+                return Err(format!(
+                    "[safety].calib_max_current must be > 0 (got {v})"
+                ));
+            }
+            None => max_current_a * 0.10,
+        };
+        let calib_max_voltage_v = match s.calib_max_voltage {
+            Some(v) if v.is_finite() && v > 0.0 => {
+                if v > max_voltage_v {
+                    return Err(format!(
+                        "[safety].calib_max_voltage ({v}) exceeds [safety].max_voltage ({max_voltage_v})"
+                    ));
+                }
+                v
+            }
+            Some(v) => {
+                return Err(format!(
+                    "[safety].calib_max_voltage must be > 0 (got {v})"
+                ));
+            }
+            None => (max_voltage_v * 0.80).min(4.2),
+        };
         let max_velocity_rad_s = match (s.max_velocity, s.max_velocity_rad) {
             (Some(_), Some(_)) => {
                 return Err(
@@ -702,7 +745,7 @@ impl SafetyLimits {
         Ok(Self {
             max_voltage_v,
             min_bus_voltage_v: s.min_bus_voltage_v,
-            max_current_a: s.max_current.unwrap_or_else(default_max_current_a),
+            max_current_a,
             continuous_current_a: s.continuous_current_a,
             i2t_limit: s.i2t_limit,
             max_velocity_rad_s,
@@ -717,6 +760,8 @@ impl SafetyLimits {
             runaway_timeout_ms: s.runaway_timeout_ms,
             max_angle_jump_rad: s.max_angle_jump_rad,
             max_enable_step_rad: s.max_enable_step_rad,
+            calib_max_current_a,
+            calib_max_voltage_v,
         })
     }
 }
@@ -738,6 +783,8 @@ impl Default for SafetyLimits {
             runaway_timeout_ms: None,
             max_angle_jump_rad: None,
             max_enable_step_rad: None,
+            calib_max_current_a: default_calib_max_current_a(),
+            calib_max_voltage_v: default_calib_max_voltage_v(),
         }
     }
 }

@@ -117,6 +117,8 @@ pub fn generate_bsp_rust_code(board: &BarefocBoardConfig) -> String {
     code.push_str("    pub runaway_timeout_ms: Option<u32>,\n");
     code.push_str("    pub max_angle_jump_rad: Option<f32>,\n");
     code.push_str("    pub max_enable_step_rad: Option<f32>,\n");
+    code.push_str("    pub calib_max_current_a: f32,\n");
+    code.push_str("    pub calib_max_voltage_v: f32,\n");
     code.push_str("}\n\n");
 
     code.push_str("#[derive(Debug, Clone, Copy, PartialEq)]\n");
@@ -212,6 +214,8 @@ pub fn generate_bsp_rust_code(board: &BarefocBoardConfig) -> String {
     code.push_str(&format!("pub const PWM_FREQUENCY_HZ: u32 = {};\n", pwm_freq_hz));
     code.push_str(&format!("pub const MAX_VOLTAGE_V: f32 = {:.3};\n", board.safety.max_voltage_v));
     code.push_str(&format!("pub const MAX_CURRENT_A: f32 = {:.3};\n", board.safety.max_current_a));
+    code.push_str(&format!("pub const CALIB_MAX_CURRENT_A: f32 = {:.3};\n", board.safety.calib_max_current_a));
+    code.push_str(&format!("pub const CALIB_MAX_VOLTAGE_V: f32 = {:.3};\n", board.safety.calib_max_voltage_v));
     code.push_str(&format!("pub const MAX_VELOCITY_RAD_S: f32 = {:.3};\n", board.safety.max_velocity_rad_s));
     code.push_str(&format!("pub const DEFAULT_VOLTAGE_LIMIT: f32 = {:.3};\n", board.defaults.voltage_limit));
     code.push_str(&format!("pub const DEFAULT_CURRENT_LIMIT: f32 = {:.3};\n", board.defaults.current_limit));
@@ -254,6 +258,8 @@ pub fn generate_bsp_rust_code(board: &BarefocBoardConfig) -> String {
     code.push_str(&format!("    runaway_timeout_ms: {:?},\n", board.safety.runaway_timeout_ms));
     code.push_str(&format!("    max_angle_jump_rad: {},\n", option_f32(board.safety.max_angle_jump_rad)));
     code.push_str(&format!("    max_enable_step_rad: {},\n", option_f32(board.safety.max_enable_step_rad)));
+    code.push_str(&format!("    calib_max_current_a: {:.3},\n", board.safety.calib_max_current_a));
+    code.push_str(&format!("    calib_max_voltage_v: {:.3},\n", board.safety.calib_max_voltage_v));
     code.push_str("};\n\n");
 
     code.push_str("pub const RUNTIME_DEFAULTS: RuntimeDefaults = RuntimeDefaults {\n");

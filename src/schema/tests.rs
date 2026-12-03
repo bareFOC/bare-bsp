@@ -896,3 +896,76 @@ sda_pin: PB4
         let err2 = parse_bareboot_cfg(conflict_comm).unwrap_err();
         assert!(err2.contains("Pin conflict"), "got: {err2}");
     }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn safety_calib_limits_defaults_and_validation() {
+        let base_cfg = r#"
+[board]
+name: test-board
+mcu: stm32h503kbu6
+
+[communication host_bus]
+protocol: i2c
+peripheral: I2C2
+scl_pin: PB3
+sda_pin: PB4
+address: 0x40
+
+[communication sensor_bus]
+protocol: i2c
+role: master
+scl_pin: PB6
+sda_pin: PB7
+
+[safety]
+max_voltage: 6.0
+max_current: 2.0
+
+[defaults]
+voltage_limit: 5.0
+current_limit: 1.0
+
+[motor_driver]
+type: drv8411a
+high_pwm_pin: PA9
+low_pwm_pin: PB0
+
+[sensor s0]
+type: tmag5273
+bus: sensor_bus
+motor: 0
+"#;
+        let parsed = parse_barefoc_cfg(base_cfg).unwrap();
+        assert!((parsed.safety.calib_max_current_a - 0.20).abs() < 1e-6);
+        assert!((parsed.safety.calib_max_voltage_v - 4.2).abs() < 1e-6);
+
+        let low_rail_cfg = base_cfg.replace("max_voltage: 6.0", "max_voltage: 5.0");
+        let parsed_low_rail = parse_barefoc_cfg(&low_rail_cfg).unwrap();
+        assert!((parsed_low_rail.safety.calib_max_voltage_v - 4.0).abs() < 1e-6);
+
+        let explicit_cfg = format!(
+            "{}\n",
+            base_cfg.replace(
+                "max_current: 2.0",
+                "max_current: 2.0\ncalib_max_current: 0.45\ncalib_max_voltage: 3.8"
+            )
+        );
+        let parsed_explicit = parse_barefoc_cfg(&explicit_cfg).unwrap();
+        assert!((parsed_explicit.safety.calib_max_current_a - 0.45).abs() < 1e-6);
+        assert!((parsed_explicit.safety.calib_max_voltage_v - 3.8).abs() < 1e-6);
+
+        let bad_cur_cfg = base_cfg.replace(
+            "max_current: 2.0",
+            "max_current: 2.0\ncalib_max_current: 2.5",
+        );
+        let err_cur = parse_barefoc_cfg(&bad_cur_cfg).unwrap_err();
+        assert!(err_cur.contains("calib_max_current"), "got: {err_cur}");
+
+        let bad_volt_cfg = base_cfg.replace(
+            "max_voltage: 6.0",
+            "max_voltage: 6.0\ncalib_max_voltage: 7.0",
+        );
+        let err_volt = parse_barefoc_cfg(&bad_volt_cfg).unwrap_err();
+        assert!(err_volt.contains("calib_max_voltage"), "got: {err_volt}");
+    }
