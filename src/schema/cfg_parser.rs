@@ -337,6 +337,7 @@ fn serialize_json_to_klipper_cfg(root: &serde_json::Value) -> Result<String, Str
         "kinematics",
         "motor_driver",
         "sensor",
+        "bemf_sense",
         "assets",
     ];
 
@@ -471,6 +472,7 @@ pub fn parse_barefoc_cfg(cfg_str: &str) -> Result<BarefocBoardConfig, String> {
         kinematics_sensor_map,
         motor_driver: raw.motor_driver,
         sensor: raw.sensor,
+        bemf_sense: raw.bemf_sense,
         assets: raw.assets,
     })
 }

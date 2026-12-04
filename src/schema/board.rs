@@ -45,8 +45,26 @@ pub struct BarefocBoardConfig {
     pub motor_driver: BTreeMap<String, MotorDriverConfig>,
     #[serde(default)]
     pub sensor: BTreeMap<String, SensorInstanceConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bemf_sense: Option<BemfSenseConfig>,
     #[serde(default)]
     pub assets: BundledAssets,
+}
+
+/// Terminal BEMF voltage-divider sensing configuration (`[bemf_sense]`),
+/// independent of any angle encoder in `[sensor <name>]`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BemfSenseConfig {
+    /// Virtual neutral (`COMMON`) ADC pin (e.g. `PA0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub common_pin: Option<PinSpec>,
+    /// Three phase BEMF divider ADC pins (`PH_A, PH_B, PH_C`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phase_pins: Vec<PinSpec>,
+    /// Resistor divider gain `(R_top + R_bot) / R_bot` (e.g. `11.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divider_gain: Option<f32>,
 }
 
 #[cfg(feature = "foc")]
@@ -210,6 +228,8 @@ pub(super) struct RawBarefocBoardConfig {
     pub motor_driver: BTreeMap<String, MotorDriverConfig>,
     #[serde(default)]
     pub sensor: BTreeMap<String, SensorInstanceConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bemf_sense: Option<BemfSenseConfig>,
     #[serde(default)]
     pub assets: BundledAssets,
 }
