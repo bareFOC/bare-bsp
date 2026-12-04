@@ -168,7 +168,12 @@ pub fn generate_bsp_rust_code(board: &BarefocBoardConfig) -> String {
     }
     emit_opt_pin_meta(&mut code, "PIN_UNIVERSAL_LED", board.board.universal_led.as_ref());
     emit_opt_pin_meta(&mut code, "PIN_POWER_LED", board.board.power_led.as_ref());
+    emit_opt_pin_meta(&mut code, "PIN_WARNING_LED", board.board.warning_led.as_ref());
     emit_opt_pin_meta(&mut code, "PIN_COMM_LED", board.board.comm_led.as_ref());
+    code.push_str(&format!(
+        "pub const WARNING_SHARES_POWER_LED: bool = {};\n",
+        board.board.warning_shares_power_led()
+    ));
 
     // Memory Layout
     code.push_str(&format!("pub const FLASH_ORIGIN: u32 = 0x{:08X};\n", board.memory.flash_origin));
@@ -689,8 +694,12 @@ fn emit_embassy_rp_bindings(code: &mut String, board: &BarefocBoardConfig) {
     code.push_str("    use embassy_rp::peripherals;\n");
     code.push_str("    use embassy_rp::Peri;\n\n");
 
+    let shares_power = board.board.warning_shares_power_led();
     code.push_str("    pub struct StatusLedPeripherals {\n");
     for (field, led_opt) in board.board.status_led_entries() {
+        if field == "warning_led" && shares_power {
+            continue;
+        }
         if let Some(led) = led_opt {
             let pid = rp_pin_ident(&led.pin);
             code.push_str(&format!("        pub {field}: Peri<'static, peripherals::{pid}>,\n"));
@@ -878,9 +887,11 @@ fn emit_embassy_stm32_bindings(
          \x20   }\n\n",
     );
 
+    let shares_power = board.board.warning_shares_power_led();
     for (type_name, led_opt) in [
         ("UniversalLed", board.board.universal_led.as_ref()),
         ("PowerLed", board.board.power_led.as_ref()),
+        ("WarningLed", board.board.warning_led.as_ref()),
         ("CommLed", board.board.comm_led.as_ref()),
     ] {
         let active_low = led_opt.map(|p| p.inverted).unwrap_or(false);
@@ -888,8 +899,47 @@ fn emit_embassy_stm32_bindings(
     }
     code.push('\n');
 
+    code.push_str(
+        "    pub struct StatusIndicators {\n\
+         \x20       pub universal: Option<UniversalLed>,\n\
+         \x20       pub power: Option<PowerLed>,\n\
+         \x20       pub warning: Option<WarningLed>,\n\
+         \x20       pub comm: Option<CommLed>,\n\
+         \x20   }\n\n\
+         \x20   impl StatusIndicators {\n\
+         \x20       #[inline(always)]\n\
+         \x20       pub fn init_power_on(&mut self) {\n\
+         \x20           if let Some(ref mut pled) = self.power {\n\
+         \x20               pled.set_on();\n\
+         \x20           }\n\
+         \x20       }\n\
+         \x20       #[inline(always)]\n\
+         \x20       pub fn update_warning(&mut self, now_ms: u32, warning_active: bool) {\n\
+         \x20           let blink_on = (now_ms % 100) < 50;\n\
+         \x20           if let Some(ref mut wled) = self.warning {\n\
+         \x20               wled.set(warning_active && blink_on);\n\
+         \x20           }\n\
+         \x20           if super::WARNING_SHARES_POWER_LED {\n\
+         \x20               if let Some(ref mut pled) = self.power {\n\
+         \x20                   pled.set(!warning_active || blink_on);\n\
+         \x20               }\n\
+         \x20           }\n\
+         \x20       }\n\
+         \x20       #[inline(always)]\n\
+         \x20       pub fn update_comm_heartbeat(&mut self, now_ms: u32, connected: bool) {\n\
+         \x20           if let Some(ref mut cled) = self.comm {\n\
+         \x20               let phase = now_ms % 1000;\n\
+         \x20               cled.set(connected && (phase < 80 || (180..260).contains(&phase)));\n\
+         \x20           }\n\
+         \x20       }\n\
+         \x20   }\n\n",
+    );
+
     code.push_str("    pub struct StatusLedPeripherals {\n");
     for (field, led_opt) in board.board.status_led_entries() {
+        if field == "warning_led" && shares_power {
+            continue;
+        }
         if let Some(p) = led_opt {
             let pin = sanitize_ident(&p.pin);
             code.push_str(&format!("        pub {field}: Peri<'static, peripherals::{pin}>,\n"));
@@ -901,6 +951,9 @@ fn emit_embassy_stm32_bindings(
     code.push_str("        ($p:expr) => {\n");
     code.push_str("            $crate::bsp::embassy_bsp::StatusLedPeripherals {\n");
     for (field, led_opt) in board.board.status_led_entries() {
+        if field == "warning_led" && shares_power {
+            continue;
+        }
         if let Some(p) = led_opt {
             let pin = sanitize_ident(&p.pin);
             code.push_str(&format!("                {field}: $p.{pin},\n"));
@@ -914,26 +967,39 @@ fn emit_embassy_stm32_bindings(
     code.push_str("    macro_rules! take_status_indicators {\n");
     code.push_str("        ($leds:expr) => {{\n");
     code.push_str("            let _leds = $leds;\n");
-    code.push_str("            (\n");
-    for ((field, led_opt), type_name) in board
+    code.push_str("            $crate::bsp::embassy_bsp::StatusIndicators {\n");
+    for ((field, led_opt), (struct_field, type_name)) in board
         .board
         .status_led_entries()
         .into_iter()
-        .zip(["UniversalLed", "PowerLed", "CommLed"])
+        .zip([
+            ("universal", "UniversalLed"),
+            ("power", "PowerLed"),
+            ("warning", "WarningLed"),
+            ("comm", "CommLed"),
+        ])
     {
+        if field == "warning_led" && shares_power {
+            code.push_str(&format!(
+                "                {struct_field}: None::<$crate::bsp::embassy_bsp::{type_name}>,\n"
+            ));
+            continue;
+        }
         match led_opt {
             Some(p) => {
                 let init_level = if p.inverted { "High" } else { "Low" };
                 code.push_str(&format!(
-                    "                Some($crate::bsp::embassy_bsp::{type_name}::new(embassy_stm32::gpio::Output::new(_leds.{field}, embassy_stm32::gpio::Level::{init_level}, embassy_stm32::gpio::Speed::Low))),\n"
+                    "                {struct_field}: Some($crate::bsp::embassy_bsp::{type_name}::new(embassy_stm32::gpio::Output::new(_leds.{field}, embassy_stm32::gpio::Level::{init_level}, embassy_stm32::gpio::Speed::Low))),\n"
                 ));
             }
             None => {
-                code.push_str(&format!("                None::<$crate::bsp::embassy_bsp::{type_name}>,\n"));
+                code.push_str(&format!(
+                    "                {struct_field}: None::<$crate::bsp::embassy_bsp::{type_name}>,\n"
+                ));
             }
         }
     }
-    code.push_str("            )\n");
+    code.push_str("            }\n");
     code.push_str("        }};\n");
     code.push_str("    }\n");
     code.push_str("    pub(crate) use take_status_indicators;\n\n");

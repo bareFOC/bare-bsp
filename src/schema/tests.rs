@@ -899,6 +899,55 @@ sda_pin: PB4
 
     #[cfg(feature = "foc")]
     #[test]
+    fn warning_led_standalone_and_shared_with_power_led() {
+        let shared = r#"
+[board]
+mcu: stm32h503kbu6
+power_led: PC14
+warning_led: PC14
+comm_led: PB8
+
+[communication host]
+protocol: uart
+peripheral: USART1
+tx_pin: PB6
+rx_pin: PB7
+bitrate: 250000
+
+[safety]
+max_voltage: 12.6
+
+[motor_driver]
+type: drv8311
+pwm_pin: PB5, PA9, PA8
+en_pin: PB1, PB0, PA7
+
+[sensor s0]
+type: mt6701_ssi
+bus: SPI2
+clk_pin: PA12
+data_pin: PA15
+cs_pin: !PA11
+"#;
+        let cfg = parse_barefoc_cfg(shared).expect("shared power_led + warning_led should parse");
+        assert!(cfg.board.warning_shares_power_led());
+
+        let code = crate::codegen::generate_bsp_rust_code(&cfg);
+        assert!(code.contains("pub const WARNING_SHARES_POWER_LED: bool = true;"));
+        assert!(!code.contains("pub warning_led: Peri"));
+        assert!(code.contains("pub power_led: Peri"));
+
+        let mismatched = shared.replace("warning_led: PC14", "warning_led: !PC14");
+        let err = parse_barefoc_cfg(&mismatched).unwrap_err();
+        assert!(err.contains("mismatched polarity"), "got: {err}");
+
+        let conflict_comm = shared.replace("warning_led: PC14", "warning_led: PB8");
+        let err2 = parse_barefoc_cfg(&conflict_comm).unwrap_err();
+        assert!(err2.contains("Pin conflict"), "got: {err2}");
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
     fn safety_calib_limits_defaults_and_validation() {
         let base_cfg = r#"
 [board]

@@ -230,6 +230,8 @@ pub struct BoardInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power_led: Option<PinSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning_led: Option<PinSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comm_led: Option<PinSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub initial_pins: Vec<PinSpec>,
@@ -243,28 +245,51 @@ pub struct BoardInfo {
 
 impl BoardInfo {
     /// Returns the configured indicator LEDs as `(field_name, &PinSpec)` pairs.
-    pub fn status_led_entries(&self) -> [(&'static str, Option<&PinSpec>); 3] {
+    pub fn status_led_entries(&self) -> [(&'static str, Option<&PinSpec>); 4] {
         [
             ("universal_led", self.universal_led.as_ref()),
             ("power_led", self.power_led.as_ref()),
+            ("warning_led", self.warning_led.as_ref()),
             ("comm_led", self.comm_led.as_ref()),
         ]
     }
 
-    /// Validates that `universal_led`, `power_led`, and `comm_led` do not share a GPIO pin.
+    /// Returns `true` when `warning_led` and `power_led` reference the same GPIO pin.
+    pub fn warning_shares_power_led(&self) -> bool {
+        match (&self.power_led, &self.warning_led) {
+            (Some(p), Some(w)) => {
+                p.as_pin_name().eq_ignore_ascii_case(w.as_pin_name())
+            }
+            _ => false,
+        }
+    }
+
+    /// Validates indicator LED pin assignments.
+    ///
+    /// `warning_led` and `power_led` may share the same GPIO pin provided their polarity
+    /// (`!` active-low) matches; all other duplicate pin assignments are rejected.
     pub fn validate_status_leds(&self) -> Result<(), String> {
-        let mut seen: BTreeMap<String, &'static str> = BTreeMap::new();
+        let mut seen: BTreeMap<String, (&'static str, bool)> = BTreeMap::new();
         for (field, spec_opt) in self.status_led_entries() {
             let Some(spec) = spec_opt else { continue };
             let pin = spec.as_pin_name().to_ascii_uppercase();
             if pin.is_empty() {
                 return Err(format!("[board].{field} has an empty pin name"));
             }
-            if let Some(prev) = seen.insert(pin.clone(), field) {
+            if let Some(&(prev, prev_inv)) = seen.get(&pin) {
+                if field == "warning_led" && prev == "power_led" {
+                    if prev_inv != spec.inverted {
+                        return Err(format!(
+                            "Pin conflict: [board].warning_led shares GPIO pin {pin} with [board].power_led but has mismatched polarity"
+                        ));
+                    }
+                    continue;
+                }
                 return Err(format!(
                     "Pin conflict: GPIO pin {pin} in [board].{field} is already claimed by [board].{prev}"
                 ));
             }
+            seen.insert(pin, (field, spec.inverted));
         }
         Ok(())
     }
