@@ -3,8 +3,9 @@ use super::board::{
 };
 #[cfg(feature = "foc")]
 use super::board::{
-    derive_coupling_mask_and_sensor_map, validate_kinematics, validate_safety_and_defaults,
-    validate_sensors, BarefocBoardConfig, RawBarefocBoardConfig, SafetyLimits,
+    derive_coupling_mask_and_sensor_map, resolve_kinematics, validate_kinematics,
+    validate_motor_driver_pins, validate_safety_and_defaults, validate_sensors,
+    BarefocBoardConfig, RawBarefocBoardConfig, SafetyLimits,
 };
 use super::memory::MemoryLayout;
 use super::pin::{PinPull, PinSpec};
@@ -413,6 +414,28 @@ fn resolve_vbus_adc(board: &mut super::board::BoardInfo) -> Result<(), String> {
 }
 
 #[cfg(feature = "foc")]
+/// Extracts the declaration order of named `[<section> <name>]` headers from a
+/// `.cfg` source (e.g. `[motor_driver m0]`, `[motor_driver m1]`).
+///
+/// Unnamed `[<section>]` headers do not contribute an entry.
+fn extract_named_section_order(cfg_str: &str, section: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in cfg_str.lines() {
+        let trimmed = strip_cfg_comment(raw_line).trim();
+        if !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
+            continue;
+        }
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if let Ok((sec, Some(name))) = parse_section_header(inner) {
+            if sec.eq_ignore_ascii_case(section) && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(feature = "foc")]
 pub fn parse_barefoc_cfg(cfg_str: &str) -> Result<BarefocBoardConfig, String> {
     let json_val = parse_klipper_cfg_to_json(cfg_str)
         .map_err(|e| format!("Failed to parse barefoc.cfg: {e}"))?;
@@ -421,13 +444,25 @@ pub fn parse_barefoc_cfg(cfg_str: &str) -> Result<BarefocBoardConfig, String> {
 
     raw.board.apply_mcu_defaults();
 
+    // Shape-validate every [motor_driver] block first (no timer solving yet).
     for (name, gd) in raw.motor_driver.iter_mut() {
         gd.infer_defaults();
-        gd.validate(name, &raw.board.mcu)?;
+        gd.validate_shape(name)?;
     }
 
-    for joint in raw.kinematics.values_mut() {
-        joint.infer_defaults();
+    // Declaration-order driver slots: symbolic [kinematics] references, shared-pin
+    // validation, and board-wide timer solving all key off this order.
+    let motor_driver_order = extract_named_section_order(cfg_str, "motor_driver");
+    let mut ordered_drivers: Vec<(String, super::board::MotorDriverConfig)> = Vec::new();
+    for name in &motor_driver_order {
+        if let Some(md) = raw.motor_driver.get(name) {
+            ordered_drivers.push((name.clone(), md.clone()));
+        }
+    }
+    for (name, md) in &raw.motor_driver {
+        if !motor_driver_order.iter().any(|n| n == name) {
+            ordered_drivers.push((name.clone(), md.clone()));
+        }
     }
 
     for sensor in raw.sensor.values_mut() {
@@ -450,9 +485,24 @@ pub fn parse_barefoc_cfg(cfg_str: &str) -> Result<BarefocBoardConfig, String> {
     resolve_vbus_adc(&mut raw.board)?;
     validate_sensors(&raw.sensor, &raw.communication, &raw.board.mcu)?;
     validate_safety_and_defaults(&safety, &raw.defaults)?;
-    validate_kinematics(&raw.kinematics)?;
+    validate_motor_driver_pins(&ordered_drivers)?;
+    let timer_plan = crate::timer_solver::solve_board_timers(&raw.board.mcu, &ordered_drivers)?;
+
+    let slot_ranges: Vec<(&str, usize, usize)> = ordered_drivers
+        .iter()
+        .scan(0usize, |cursor, (name, md)| {
+            let start = *cursor;
+            *cursor += md.channel_count();
+            Some((name.as_str(), start, md.channel_count()))
+        })
+        .collect();
+    let mut kinematics = resolve_kinematics(raw.kinematics, &slot_ranges)?;
+    for joint in kinematics.values_mut() {
+        joint.infer_defaults();
+    }
+    validate_kinematics(&kinematics)?;
     let (kinematics_coupling_mask, kinematics_sensor_map) =
-        derive_coupling_mask_and_sensor_map(&raw.kinematics);
+        derive_coupling_mask_and_sensor_map(&kinematics);
 
     let mut bootloader = raw.bootloader.resolve(&raw.board, &raw.communication);
     let memory = MemoryLayout::derive(&raw.board, &bootloader, &raw.memory);
@@ -467,10 +517,12 @@ pub fn parse_barefoc_cfg(cfg_str: &str) -> Result<BarefocBoardConfig, String> {
         bootloader,
         safety,
         defaults: raw.defaults,
-        kinematics: raw.kinematics,
+        kinematics,
         kinematics_coupling_mask,
         kinematics_sensor_map,
         motor_driver: raw.motor_driver,
+        motor_driver_order,
+        timer_plan,
         sensor: raw.sensor,
         bemf_sense: raw.bemf_sense,
         assets: raw.assets,

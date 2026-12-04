@@ -5,7 +5,8 @@
 //! fields from `barefoc.cfg`.
 
 use crate::schema::PinSpec;
-use std::collections::BTreeSet;
+use crate::schema::board::MotorDriverConfig;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A single hardware timer channel capability for a pin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +170,10 @@ pub fn pin_timer_caps(mcu: &str, pin: &str) -> Vec<TimerCap> {
     } else {
         // Generic STM32 fallback
         match p.as_str() {
+            "PA0" => vec![tc("TIM2", 1, false)],
+            "PA1" => vec![tc("TIM2", 2, false)],
+            "PA2" => vec![tc("TIM2", 3, false)],
+            "PA3" => vec![tc("TIM2", 4, false)],
             "PA6" => vec![tc("TIM3", 1, false)],
             "PA7" => vec![tc("TIM3", 2, false), tc("TIM1", 1, true)],
             "PA8" => vec![tc("TIM1", 1, false)],
@@ -508,6 +513,185 @@ pub struct SolvedStepper {
     pub pins: Vec<PinAssignment>,
 }
 
+/// Board-wide registry of claimed `(timer_name, channel)` pairs across ALL
+/// `[motor_driver]` blocks (REQ-3).
+///
+/// Threaded through `solve_driver_timers` while solving every driver block
+/// sequentially; a duplicate claim or an incompatible frequency /
+/// complementary configuration on the same timer is rejected.
+#[derive(Debug, Clone, Default)]
+pub struct ClaimedTimers {
+    /// Claimed `(timer_name, channel)` pairs, board-wide.
+    pub claims: BTreeSet<(String, u8)>,
+    /// Per-timer metadata (`pwm_frequency_hz`, complementary usage, claiming drivers).
+    pub timers: BTreeMap<String, TimerClaim>,
+}
+
+/// Metadata for one hardware timer claimed by one or more `[motor_driver]` blocks.
+#[derive(Debug, Clone)]
+pub struct TimerClaim {
+    /// Configured PWM carrier frequency in Hz; must match across sharing drivers.
+    pub frequency_hz: u32,
+    /// Whether the timer is used in complementary (6-PWM) mode.
+    pub complementary: bool,
+    /// Driver-slot names that claim channels on this timer.
+    pub drivers: Vec<String>,
+}
+
+impl ClaimedTimers {
+    /// Creates an empty board-wide claim set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attempts to claim one `(timer, channel)` pair for driver `name`.
+    fn claim(&mut self, name: &str, timer: &str, channel: u8) -> Result<(), String> {
+        if !self.claims.insert((timer.to_string(), channel)) {
+            let prev = self
+                .timers
+                .get(timer)
+                .and_then(|t| t.drivers.first().cloned())
+                .unwrap_or_default();
+            return Err(format!(
+                "Timer-channel conflict: ({timer}, CH{channel}) is claimed by both [motor_driver.{prev}] and [motor_driver.{name}]; each (timer, channel) pair may be used by only one [motor_driver] block"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Registers per-timer metadata for driver `name`, rejecting mismatched
+    /// PWM frequency or complementary/non-complementary mixing on one timer.
+    fn register(
+        &mut self,
+        name: &str,
+        timer: &str,
+        frequency_hz: u32,
+        complementary: bool,
+    ) -> Result<(), String> {
+        match self.timers.get_mut(timer) {
+            Some(meta) => {
+                if meta.frequency_hz != frequency_hz {
+                    return Err(format!(
+                        "Timer conflict: [motor_driver.{name}] configures {timer} at {frequency_hz} Hz but [motor_driver.{}] already configures it at {} Hz; drivers sharing a timer must use the same pwm_frequency_hz",
+                        meta.drivers.first().cloned().unwrap_or_default(),
+                        meta.frequency_hz
+                    ));
+                }
+                if meta.complementary != complementary {
+                    return Err(format!(
+                        "Timer conflict: [motor_driver.{name}] uses {timer} in {} mode but [motor_driver.{}] already uses it in {} mode; complementary and non-complementary drivers cannot share a timer",
+                        if complementary { "complementary (6-PWM)" } else { "non-complementary" },
+                        meta.drivers.first().cloned().unwrap_or_default(),
+                        if meta.complementary { "complementary (6-PWM)" } else { "non-complementary" },
+                    ));
+                }
+                meta.drivers.push(name.to_string());
+            }
+            None => {
+                self.timers.insert(
+                    timer.to_string(),
+                    TimerClaim {
+                        frequency_hz,
+                        complementary,
+                        drivers: vec![name.to_string()],
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Solved board-wide timer assignment for one `[motor_driver]` block.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SolvedDriverTimers {
+    /// Distinct timer names claimed by this driver block.
+    pub timers: BTreeSet<String>,
+}
+
+/// Solves one `[motor_driver]` block and registers its `(timer, channel)` claims in the
+/// board-wide `claimed` set, returning the per-driver solved timer assignment.
+///
+/// `mcu` must be an STM32 family id; other MCUs return an empty assignment (timer
+/// solving is only performed for STM32 targets).
+pub fn solve_driver_timers(
+    mcu: &str,
+    name: &str,
+    md: &MotorDriverConfig,
+    claimed: &mut ClaimedTimers,
+) -> Result<SolvedDriverTimers, String> {
+    let mut solved = SolvedDriverTimers::default();
+    if !mcu.to_ascii_lowercase().starts_with("stm32") {
+        return Ok(solved);
+    }
+    let topo = md.topology.to_ascii_lowercase();
+    let has_hi_lo = !md.high_pwm_pin.is_empty();
+    let complementary = topo == "half_bridge" && has_hi_lo;
+
+    let claims: Vec<(String, u8)> = if topo == "half_bridge" {
+        if has_hi_lo {
+            let s = solve_half_bridge_6pwm(mcu, &md.high_pwm_pin, &md.low_pwm_pin)?;
+            s.channels.iter().map(|&ch| (s.timer.clone(), ch)).collect()
+        } else {
+            let s = solve_half_bridge_3pwm(mcu, &md.pwm_pin)?;
+            s.channels.iter().map(|&ch| (s.timer.clone(), ch)).collect()
+        }
+    } else if topo == "stepper" {
+        let s = solve_stepper_pwm(mcu, &md.pwm_pin)?;
+        s.pins
+            .iter()
+            .filter_map(|pa| match pa {
+                PinAssignment::Pwm { timer, channel, .. } => Some((timer.clone(), *channel)),
+                PinAssignment::GpioDir => None,
+            })
+            .collect()
+    } else if has_hi_lo {
+        let s = solve_h_bridges(mcu, &md.high_pwm_pin, &md.low_pwm_pin, false)?;
+        bridge_claims(&s)
+    } else if !md.dir_pin.is_empty() {
+        let s = solve_h_bridges(mcu, &md.pwm_pin, &md.dir_pin, true)?;
+        bridge_claims(&s)
+    } else {
+        Vec::new()
+    };
+
+    for (timer, channel) in claims {
+        claimed.claim(name, &timer, channel)?;
+        claimed.register(name, &timer, md.pwm_frequency_hz, complementary)?;
+        solved.timers.insert(timer);
+    }
+    Ok(solved)
+}
+
+fn bridge_claims(s: &SolvedHBridges) -> Vec<(String, u8)> {
+    s.bridges
+        .iter()
+        .flat_map(|b| [b.in1.clone(), b.in2.clone()])
+        .filter_map(|pa| match pa {
+            PinAssignment::Pwm { timer, channel, .. } => Some((timer, channel)),
+            PinAssignment::GpioDir => None,
+        })
+        .collect()
+}
+
+/// Solves timer assignments for every `[motor_driver]` block sequentially against one
+/// board-wide `ClaimedTimers` set (REQ-3).
+///
+/// Returns `(driver_name -> SolvedDriverTimers)` in declaration order. Non-STM32 MCUs
+/// yield an empty plan (timer solving is STM32-only, matching `MotorDriverConfig::validate`).
+pub fn solve_board_timers(
+    mcu: &str,
+    drivers: &[(String, MotorDriverConfig)],
+) -> Result<BTreeMap<String, SolvedDriverTimers>, String> {
+    let mut plan = BTreeMap::new();
+    let mut claimed = ClaimedTimers::new();
+    for (name, md) in drivers {
+        let solved = solve_driver_timers(mcu, name, md, &mut claimed)?;
+        plan.insert(name.clone(), solved);
+    }
+    Ok(plan)
+}
+
 /// Solves collision-free PWM timer/channel assignments for a stepper driver (2-PWM or 4-PWM).
 pub fn solve_stepper_pwm(mcu: &str, pwm_pins: &[PinSpec]) -> Result<SolvedStepper, String> {
     if pwm_pins.len() != 2 && pwm_pins.len() != 4 {
@@ -646,6 +830,87 @@ mod tests {
         let solved = solve_half_bridge_6pwm("stm32g431cbu6", &hi, &lo).unwrap();
         assert_eq!(solved.timer, "TIM1");
         assert_eq!(solved.channels, [3, 2, 1]);
+    }
+
+    fn test_driver(topo: &str, hi: &[&str], lo: &[&str]) -> MotorDriverConfig {
+        let parse = |raw: &str| PinSpec::parse(raw);
+        MotorDriverConfig {
+            driver_type: "generic".to_string(),
+            topology: topo.to_string(),
+            pwm_frequency_hz: 24_000,
+            high_pwm_pin: hi.iter().map(|p| parse(p)).collect(),
+            low_pwm_pin: lo.iter().map(|p| parse(p)).collect(),
+            pwm_pin: Vec::new(),
+            en_pin: Vec::new(),
+            dir_pin: Vec::new(),
+            sleep_pin: None,
+            fault_pin: None,
+            cs_pin: None,
+            spi_bus: None,
+            spi_sck_pin: None,
+            spi_mosi_pin: None,
+            spi_miso_pin: None,
+            current_sense: None,
+            current_adc_pin: Vec::new(),
+            csa_gain: None,
+            ripropi_ohms: None,
+            shunt_ohms: None,
+        }
+    }
+
+    #[test]
+    fn claimed_timers_reject_frequency_and_complementary_mismatch() {
+        let mut claimed = ClaimedTimers::new();
+        assert!(claimed.register("a", "TIM1", 24_000, false).is_ok());
+        // Frequency mismatch on a shared timer must be rejected.
+        assert!(claimed.register("b", "TIM1", 32_000, false).is_err());
+        // Complementary / non-complementary mixing on one timer must be rejected.
+        assert!(claimed.register("b", "TIM1", 24_000, true).is_err());
+        // Identical configuration is accepted.
+        assert!(claimed.register("b", "TIM1", 24_000, false).is_ok());
+    }
+
+    #[test]
+    fn solve_board_timers_detects_cross_driver_conflicts() {
+        let drivers = vec![
+            ("a".to_string(), test_driver("h_bridge", &["PA6"], &["PA7"])),
+            ("b".to_string(), test_driver("h_bridge", &["PB4"], &["PB5"])),
+        ];
+        // PA6 -> (TIM3, CH1) and PB4 -> (TIM3, CH1) collide board-wide.
+        let err = solve_board_timers("stm32h503kbu6", &drivers).unwrap_err();
+        assert!(err.contains("Timer-channel conflict"), "got: {err}");
+        assert!(err.contains("TIM3"), "got: {err}");
+
+        // Disjoint assignments succeed and report each driver's timers.
+        let drivers = vec![
+            ("a".to_string(), test_driver("h_bridge", &["PA6"], &["PA7"])),
+            ("b".to_string(), test_driver("h_bridge", &["PA8"], &["PB15"])),
+        ];
+        let plan = solve_board_timers("stm32h503kbu6", &drivers).unwrap();
+        assert_eq!(plan["a"].timers, BTreeSet::from(["TIM3".to_string()]));
+        assert_eq!(
+            plan["b"].timers,
+            BTreeSet::from(["TIM1".to_string(), "TIM3".to_string()])
+        );
+    }
+
+    #[test]
+    fn solve_board_timers_accepts_homogeneous_multi_driver() {
+        // fishyservo-style: all four H-bridge channels across two driver blocks must
+        // claim disjoint (timer, channel) pairs.
+        let drivers = vec![
+            (
+                "m0".to_string(),
+                test_driver("h_bridge", &["PA9", "PA8"], &["PB0", "PB15"]),
+            ),
+            (
+                "m1".to_string(),
+                test_driver("h_bridge", &["PA6", "PA10"], &["PA7", "PA11"]),
+            ),
+        ];
+        let plan = solve_board_timers("stm32h503kbu6", &drivers).unwrap();
+        assert_eq!(plan["m0"].timers, BTreeSet::from(["TIM1".to_string(), "TIM3".to_string()]));
+        assert_eq!(plan["m1"].timers, BTreeSet::from(["TIM1".to_string(), "TIM3".to_string()]));
     }
 
     #[test]

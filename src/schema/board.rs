@@ -43,6 +43,15 @@ pub struct BarefocBoardConfig {
         serialize_with = "serialize_motor_driver_map"
     )]
     pub motor_driver: BTreeMap<String, MotorDriverConfig>,
+    /// Declaration order of the `[motor_driver <name>]` blocks exactly as they appear in
+    /// the `.cfg` source. Motor-channel indices (`0..N_MOTORS`) are assigned in this order,
+    /// so `[motor_driver dc0]` declared before `[motor_driver bldc0]` maps `dc0 -> 0`.
+    #[serde(skip)]
+    pub motor_driver_order: Vec<String>,
+    /// Board-wide timer/channel assignment solved across *all* `[motor_driver]` blocks
+    /// (see `crate::timer_solver::solve_board_timers`). Derived at parse time, not serialized.
+    #[serde(skip)]
+    pub timer_plan: BTreeMap<String, crate::timer_solver::SolvedDriverTimers>,
     #[serde(default)]
     pub sensor: BTreeMap<String, SensorInstanceConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,13 +84,85 @@ impl BarefocBoardConfig {
         total.max(1)
     }
 
-    /// Returns all motor drivers matching `topo` (`"h_bridge"`, `"half_bridge"`, or `"stepper"`).
+    /// Returns all motor drivers matching `topo` (`"h_bridge"`, `"half_bridge"`, or `"stepper"`),
+    /// in declaration order.
     pub fn motor_drivers_by_topology(&self, topo: &str) -> Vec<(&str, &MotorDriverConfig)> {
-        self.motor_driver
-            .iter()
+        self.motor_driver_slots()
+            .into_iter()
             .filter(|(_, md)| md.topology.eq_ignore_ascii_case(topo))
-            .map(|(k, v)| (k.as_str(), v))
             .collect()
+    }
+
+    /// Returns every `[motor_driver <name>]` block in `.cfg` declaration order.
+    ///
+    /// Declaration order defines the driver-slot index and the motor-channel index
+    /// assignment used by symbolic `[kinematics <name>]` references.
+    pub fn motor_driver_slots(&self) -> Vec<(&str, &MotorDriverConfig)> {
+        let mut out: Vec<(&str, &MotorDriverConfig)> = Vec::new();
+        for name in &self.motor_driver_order {
+            if let Some(md) = self.motor_driver.get(name) {
+                out.push((name.as_str(), md));
+            }
+        }
+        for (name, md) in &self.motor_driver {
+            if !self.motor_driver_order.iter().any(|n| n == name) {
+                out.push((name.as_str(), md));
+            }
+        }
+        out
+    }
+
+    /// Returns `(name, channel_start, channel_count)` for every driver slot in declaration order.
+    pub fn motor_driver_slot_ranges(&self) -> Vec<(&str, usize, usize)> {
+        let mut cursor = 0usize;
+        self.motor_driver_slots()
+            .into_iter()
+            .map(|(name, md)| {
+                let start = cursor;
+                cursor += md.channel_count();
+                (name, start, md.channel_count())
+            })
+            .collect()
+    }
+
+    /// Returns the shared `sleep_pin` / driver-level `en_pin` / `fault_pin` groups.
+    ///
+    /// A group is reported only when two or more `[motor_driver]` blocks reference the same
+    /// GPIO pin with identical polarity and pull (enforced by `validate_motor_driver_pins`).
+    /// Groups are ordered by kind (`Sleep`, `Enable`, `Fault`) then first-appearance.
+    pub fn shared_driver_pins(&self) -> Vec<SharedDriverPin> {
+        let slots = self.motor_driver_slots();
+        let mut groups: Vec<SharedDriverPin> = Vec::new();
+        for (slot_idx, (_name, md)) in slots.iter().enumerate() {
+            for (kind, spec) in md.shareable_control_pins() {
+                let pin_key = spec.as_pin_name().to_ascii_uppercase();
+                match groups
+                    .iter_mut()
+                    .find(|g| g.kind == kind && g.spec.as_pin_name().to_ascii_uppercase() == pin_key)
+                {
+                    Some(g) => {
+                        if !g.slots.contains(&slot_idx) {
+                            g.slots.push(slot_idx);
+                        }
+                    }
+                    None => groups.push(SharedDriverPin {
+                        kind,
+                        spec: spec.clone(),
+                        slots: vec![slot_idx],
+                    }),
+                }
+            }
+        }
+        groups.retain(|g| g.slots.len() > 1);
+        groups.sort_by_key(|g| g.kind);
+        groups
+    }
+
+    /// Returns the index of the shared driver pin of `kind` referenced by driver slot `slot`.
+    pub fn shared_driver_pin_index(&self, kind: SharedPinKind, slot: usize) -> Option<usize> {
+        self.shared_driver_pins()
+            .iter()
+            .position(|g| g.kind == kind && g.slots.contains(&slot))
     }
     /// Returns the primary host-facing communication port, selected by
     /// `bootloader == true` or `role` (`target` / `both`) — no magic key names.
@@ -102,8 +183,8 @@ impl BarefocBoardConfig {
         if let Some((k, v)) = self.communication.iter().find(|(_, p)| is_host_role(p)) {
             return Some((k.as_str(), v));
         }
-        // 3. Fall back to any port.
-        self.communication.iter().next().map(|(k, v)| (k.as_str(), v))
+        // 3. No host-facing port declared.
+        None
     }
 
     /// Returns all communication ports with `bootloader = true`.
@@ -223,7 +304,7 @@ pub(super) struct RawBarefocBoardConfig {
     #[serde(default)]
     pub defaults: RuntimeDefaults,
     #[serde(default)]
-    pub kinematics: BTreeMap<String, KinematicsJointConfig>,
+    pub kinematics: BTreeMap<String, RawKinematicsJointConfig>,
     #[serde(deserialize_with = "deserialize_motor_driver_map")]
     pub motor_driver: BTreeMap<String, MotorDriverConfig>,
     #[serde(default)]
@@ -870,6 +951,142 @@ pub struct RuntimeDefaults {
 fn default_diff_matrix() -> [f32; 4] { [0.5, 0.5, 0.5, -0.5] }
 fn default_linkage_lengths() -> [f32; 4] { [1.0; 4] }
 
+/// A `[kinematics <name>]` motor reference.
+///
+/// Accepts either a numeric `0..N_MOTORS` index or a symbolic `[motor_driver <name>]`
+/// (optionally `<name>:<ch>`) reference, resolved at parse time by `resolve_kinematics`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum MotorRef {
+    /// Numeric motor-channel index (`0..N_MOTORS`).
+    Index(u8),
+    /// Symbolic `[motor_driver <name>]` or `<name>:<ch>` reference.
+    Name(String),
+}
+
+impl MotorRef {
+    /// Returns the raw textual form of this reference.
+    pub fn as_text(&self) -> String {
+        match self {
+            Self::Index(i) => i.to_string(),
+            Self::Name(s) => s.clone(),
+        }
+    }
+}
+
+/// Raw `[kinematics <name>]` section before symbolic motor references are resolved.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawKinematicsJointConfig {
+    #[serde(rename = "type")]
+    pub joint_type: String,
+    #[serde(default)]
+    pub motor: Option<MotorRef>,
+    #[serde(default)]
+    pub motors: Vec<MotorRef>,
+    #[serde(default)]
+    pub sensor: Option<u8>,
+    #[serde(default)]
+    pub sensors: Vec<u8>,
+    #[serde(default)]
+    pub transmission: String,
+    #[serde(default = "default_gear_ratio")]
+    pub gear_ratio: f32,
+    #[serde(default = "default_diff_matrix")]
+    pub diff_matrix: [f32; 4],
+    #[serde(default = "default_linkage_lengths")]
+    pub linkage_lengths: [f32; 4],
+    #[serde(default)]
+    pub soft_limit_min_rad: Option<f32>,
+    #[serde(default)]
+    pub soft_limit_max_rad: Option<f32>,
+}
+
+/// Resolves symbolic `[motor_driver <name>]` / `<name>:<ch>` motor references in
+/// `[kinematics <name>]` `motor` / `motors` fields to canonical `0..N_MOTORS` indices.
+///
+/// `slot_ranges` is `(driver_name, channel_start, channel_count)` in declaration order.
+pub fn resolve_kinematics(
+    raw: BTreeMap<String, RawKinematicsJointConfig>,
+    slot_ranges: &[(&str, usize, usize)],
+) -> Result<BTreeMap<String, KinematicsJointConfig>, String> {
+    let mut out = BTreeMap::new();
+    for (name, r) in raw {
+        let section = format!("[kinematics.{name}]");
+        let motor = match &r.motor {
+            Some(reference) => Some(resolve_motor_ref(reference, slot_ranges, &section, "motor")?),
+            None => None,
+        };
+        let mut motors = Vec::with_capacity(r.motors.len());
+        for reference in &r.motors {
+            motors.push(resolve_motor_ref(reference, slot_ranges, &section, "motors")?);
+        }
+        out.insert(
+            name,
+            KinematicsJointConfig {
+                joint_type: r.joint_type,
+                motor,
+                motors,
+                sensor: r.sensor,
+                sensors: r.sensors,
+                transmission: r.transmission,
+                gear_ratio: r.gear_ratio,
+                diff_matrix: r.diff_matrix,
+                linkage_lengths: r.linkage_lengths,
+                soft_limit_min_rad: r.soft_limit_min_rad,
+                soft_limit_max_rad: r.soft_limit_max_rad,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn resolve_motor_ref(
+    reference: &MotorRef,
+    slot_ranges: &[(&str, usize, usize)],
+    section: &str,
+    field: &str,
+) -> Result<u8, String> {
+    let text = match reference {
+        MotorRef::Index(i) => return Ok(*i),
+        MotorRef::Name(s) => s,
+    };
+    let trimmed = text.trim();
+    let (slot_name, channel) = match trimmed.split_once(':') {
+        Some((n, ch)) => {
+            let parsed = ch.trim().parse::<usize>().map_err(|_| {
+                format!(
+                    "{section}: '{field}' reference '{trimmed}' has an invalid channel selector '{ch}'"
+                )
+            })?;
+            (n.trim(), Some(parsed))
+        }
+        None => (trimmed, None),
+    };
+    let Some((_name, start, count)) = slot_ranges
+        .iter()
+        .find(|(n, _, _)| n.eq_ignore_ascii_case(slot_name))
+    else {
+        let known: Vec<&str> = slot_ranges.iter().map(|(n, _, _)| *n).collect();
+        return Err(format!(
+            "{section}: '{field}' references unknown [motor_driver {slot_name}] (declared drivers: {})",
+            known.join(", ")
+        ));
+    };
+    let ch = channel.unwrap_or(0);
+    if ch >= *count {
+        return Err(format!(
+            "{section}: '{field}' reference '{trimmed}' selects channel {ch} but [motor_driver {slot_name}] declares {count} channel(s)"
+        ));
+    }
+    let index = start + ch;
+    if index > u8::MAX as usize {
+        return Err(format!(
+            "{section}: '{field}' reference '{trimmed}' resolves to out-of-range motor index {index}"
+        ));
+    }
+    Ok(index as u8)
+}
+
 /// One named `[kinematics <name>]` joint instance.
 ///
 /// Mirrors the 1-DOF / 2-DOF runtime joint model in
@@ -1214,7 +1431,57 @@ pub struct MotorDriverConfig {
     pub shunt_ohms: Option<f32>,
 }
 
+/// Classification of a `[motor_driver]` control pin that may be shared between blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SharedPinKind {
+    /// `sleep_pin`
+    Sleep,
+    /// Driver-level `en_pin` (only when `en_pin.len() == 1` on `h_bridge` / `stepper`).
+    Enable,
+    /// `fault_pin`
+    Fault,
+}
+
+impl SharedPinKind {
+    /// Returns the `.cfg` field name this kind originates from.
+    pub fn field_name(self) -> &'static str {
+        match self {
+            Self::Sleep => "sleep_pin",
+            Self::Enable => "en_pin",
+            Self::Fault => "fault_pin",
+        }
+    }
+}
+
+/// A `sleep_pin` / driver-level `en_pin` / `fault_pin` shared by two or more
+/// `[motor_driver]` blocks with identical polarity and pull.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedDriverPin {
+    pub kind: SharedPinKind,
+    pub spec: PinSpec,
+    /// Driver slot indices (declaration order) referencing this pin.
+    pub slots: Vec<usize>,
+}
+
 impl MotorDriverConfig {
+    /// Returns the control pins of this block that are allowed to be shared with other
+    /// `[motor_driver]` blocks: `sleep_pin`, `fault_pin`, and a driver-level `en_pin`
+    /// when `en_pin.len() == 1` on an `h_bridge` / `stepper` topology.
+    pub fn shareable_control_pins(&self) -> Vec<(SharedPinKind, &PinSpec)> {
+        let mut out: Vec<(SharedPinKind, &PinSpec)> = Vec::new();
+        if let Some(p) = self.sleep_pin.as_ref() {
+            out.push((SharedPinKind::Sleep, p));
+        }
+        let topo = self.topology.to_ascii_lowercase();
+        if self.en_pin.len() == 1 && (topo == "h_bridge" || topo == "stepper") {
+            out.push((SharedPinKind::Enable, &self.en_pin[0]));
+        }
+        if let Some(p) = self.fault_pin.as_ref() {
+            out.push((SharedPinKind::Fault, p));
+        }
+        out
+    }
+
     /// Returns the number of motor channels driven by this `[motor_driver]` block.
     pub fn channel_count(&self) -> usize {
         if self.topology.eq_ignore_ascii_case("h_bridge") {
@@ -1261,7 +1528,20 @@ impl MotorDriverConfig {
     }
 
     /// Validates drive arrays, topology, current-sense fields, and MCU timer assignment.
+    ///
+    /// Timer assignment here is solved for this block in isolation; board-wide cross-driver
+    /// conflict checking is performed by `crate::timer_solver::solve_board_timers`.
     pub fn validate(&self, name: &str, mcu: &str) -> Result<(), String> {
+        self.validate_shape(name)?;
+        if mcu.to_ascii_lowercase().starts_with("stm32") {
+            let mut claimed = crate::timer_solver::ClaimedTimers::new();
+            crate::timer_solver::solve_driver_timers(mcu, name, self, &mut claimed)?;
+        }
+        Ok(())
+    }
+
+    /// Validates drive arrays, topology, and current-sense fields (no timer solving).
+    pub fn validate_shape(&self, name: &str) -> Result<(), String> {
         let topo = self.topology.to_ascii_lowercase();
         if topo != "h_bridge" && topo != "half_bridge" && topo != "stepper" {
             return Err(format!(
@@ -1291,21 +1571,33 @@ impl MotorDriverConfig {
                 self.low_pwm_pin.len()
             ));
         }
-        if !self.en_pin.is_empty()
-            && self.pwm_pin.len() != self.en_pin.len()
-            && !(topo == "stepper" && self.en_pin.len() <= 2)
-        {
-            return Err(format!(
-                "[motor_driver.{name}]: pwm_pin ({}) and en_pin ({}) must have equal lengths",
-                self.pwm_pin.len(),
-                self.en_pin.len()
-            ));
+        if !self.en_pin.is_empty() {
+            // high/low_pwm (H-bridge / 6-PWM) blocks take a single driver-level `en_pin`
+            // or one `en_pin` per channel; pwm/en blocks pair `pwm_pin` with `en_pin`.
+            let en_ok = if has_hi_lo {
+                self.en_pin.len() == 1 || self.en_pin.len() == self.high_pwm_pin.len()
+            } else {
+                self.pwm_pin.len() == self.en_pin.len()
+                    || (topo == "stepper" && self.en_pin.len() <= 2)
+            };
+            if !en_ok {
+                return Err(format!(
+                    "[motor_driver.{name}]: en_pin ({}) must be 1 (driver-level) or match the channel count ({})",
+                    self.en_pin.len(),
+                    if has_hi_lo { self.high_pwm_pin.len() } else { self.pwm_pin.len() }
+                ));
+            }
         }
         if !self.dir_pin.is_empty() && self.pwm_pin.len() != self.dir_pin.len() {
             return Err(format!(
                 "[motor_driver.{name}]: pwm_pin ({}) and dir_pin ({}) must have equal lengths",
                 self.pwm_pin.len(),
                 self.dir_pin.len()
+            ));
+        }
+        if !has_hi_lo && topo == "h_bridge" && self.dir_pin.is_empty() {
+            return Err(format!(
+                "[motor_driver.{name}]: h_bridge pwm_pin topology requires one dir_pin per channel (1-PWM bridges need a direction pin)"
             ));
         }
         if topo == "stepper" && self.pwm_pin.len() != 2 && self.pwm_pin.len() != 4 {
@@ -1327,38 +1619,79 @@ impl MotorDriverConfig {
             ));
         }
 
-        if mcu.to_ascii_lowercase().starts_with("stm32") {
-            if topo == "half_bridge" {
-                if has_hi_lo {
-                    crate::timer_solver::solve_half_bridge_6pwm(
-                        mcu,
-                        &self.high_pwm_pin,
-                        &self.low_pwm_pin,
-                    )?;
-                } else {
-                    crate::timer_solver::solve_half_bridge_3pwm(mcu, &self.pwm_pin)?;
-                }
-            } else if topo == "stepper" {
-                crate::timer_solver::solve_stepper_pwm(mcu, &self.pwm_pin)?;
-            } else if has_hi_lo {
-                crate::timer_solver::solve_h_bridges(
-                    mcu,
-                    &self.high_pwm_pin,
-                    &self.low_pwm_pin,
-                    false,
-                )?;
-            } else if !self.dir_pin.is_empty() {
-                crate::timer_solver::solve_h_bridges(
-                    mcu,
-                    &self.pwm_pin,
-                    &self.dir_pin,
-                    true,
-                )?;
-            }
-        }
-
         Ok(())
     }
+}
+
+/// Validates GPIO pin usage across all `[motor_driver]` blocks (REQ-2).
+///
+/// - PWM pins (`pwm_pin` / `high_pwm_pin` / `low_pwm_pin`), ADC pins (`current_adc_pin`),
+///   and driver SPI CS pins (`cs_pin`) MUST be strictly unique across all blocks.
+/// - `sleep_pin`, driver-level `en_pin` (`en_pin.len() == 1` on `h_bridge` / `stepper`),
+///   and `fault_pin` MAY be shared only when polarity (`inverted`) and `pull` match
+///   identically across every referencing block.
+pub fn validate_motor_driver_pins(
+    drivers: &[(String, MotorDriverConfig)],
+) -> Result<(), String> {
+    // Strictly unique pins: PWM, ADC, and SPI CS.
+    let mut unique: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
+    fn claim_unique(
+        unique: &mut BTreeMap<String, (&'static str, String)>,
+        name: &str,
+        spec: &PinSpec,
+        kind: &'static str,
+    ) -> Result<(), String> {
+        let pin = spec.as_pin_name().to_ascii_uppercase();
+        if pin.is_empty() {
+            return Ok(());
+        }
+        if let Some((prev_kind, prev_name)) = unique.get(&pin) {
+            return Err(format!(
+                "Pin conflict: GPIO pin {pin} ([motor_driver.{name}] {kind}) is already claimed by [motor_driver.{prev_name}] ({prev_kind}); PWM, ADC, and CS pins must be unique across all [motor_driver] blocks"
+            ));
+        }
+        unique.insert(pin, (kind, name.to_string()));
+        Ok(())
+    }
+    for (name, md) in drivers {
+        for p in md.pwm_pin.iter().chain(md.high_pwm_pin.iter()).chain(md.low_pwm_pin.iter()) {
+            claim_unique(&mut unique, name, p, "pwm_pin")?;
+        }
+        for p in &md.current_adc_pin {
+            claim_unique(&mut unique, name, p, "current_adc_pin")?;
+        }
+        if let Some(cs) = &md.cs_pin {
+            claim_unique(&mut unique, name, cs, "cs_pin")?;
+        }
+    }
+
+    // Shareable control pins: identical GPIO, polarity, and pull required.
+    let mut shared: BTreeMap<(SharedPinKind, String), (PinSpec, Vec<String>)> = BTreeMap::new();
+    for (name, md) in drivers {
+        for (kind, spec) in md.shareable_control_pins() {
+            let pin = spec.as_pin_name().to_ascii_uppercase();
+            if pin.is_empty() {
+                continue;
+            }
+            let entry = shared.entry((kind, pin)).or_insert_with(|| (spec.clone(), Vec::new()));
+            if entry.0.inverted != spec.inverted || entry.0.pull != spec.pull {
+                let prev = entry
+                    .1
+                    .first()
+                    .map(|n| format!("[motor_driver.{n}]"))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "Pin conflict: [motor_driver.{name}] {} '{}' has mismatched polarity/pull with {prev} ('{}' vs '{}'); shared sleep_pin / en_pin / fault_pin require identical polarity and pull",
+                    kind.field_name(),
+                    spec,
+                    entry.0,
+                    spec,
+                ));
+            }
+            entry.1.push(name.clone());
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn deserialize_motor_driver_map<'de, D>(

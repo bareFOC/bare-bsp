@@ -203,8 +203,6 @@ pub fn generate_bsp_rust_code(board: &BarefocBoardConfig) -> String {
         code.push_str("pub const BOOTLOADER_MAILBOX_MAGIC: Option<u64> = None;\n");
     }
 
-    let first_md = board.motor_driver.values().next();
-    let pwm_freq_hz = first_md.map(|g| g.pwm_frequency_hz).unwrap_or(24_000);
 
     // Channel, sensor, and joint counts across all [motor_driver] blocks
     let n_motors: usize = board.total_motor_channels();
@@ -216,7 +214,6 @@ pub fn generate_bsp_rust_code(board: &BarefocBoardConfig) -> String {
 
     // Safety and FOC limits
     code.push_str(&format!("pub const POLE_PAIRS: u8 = {};\n", board.defaults.pole_pairs));
-    code.push_str(&format!("pub const PWM_FREQUENCY_HZ: u32 = {};\n", pwm_freq_hz));
     code.push_str(&format!("pub const MAX_VOLTAGE_V: f32 = {:.3};\n", board.safety.max_voltage_v));
     code.push_str(&format!("pub const MAX_CURRENT_A: f32 = {:.3};\n", board.safety.max_current_a));
     code.push_str(&format!("pub const CALIB_MAX_CURRENT_A: f32 = {:.3};\n", board.safety.calib_max_current_a));
@@ -366,57 +363,54 @@ pub fn generate_bsp_rust_code(board: &BarefocBoardConfig) -> String {
     }
     code.push_str("];\n\n");
 
-    // Motor driver slot metadata across all [motor_driver <name>] blocks
-    code.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n");
-    code.push_str("pub struct MotorDriverSlotMeta {\n");
+    // Motor driver slot metadata across all [motor_driver <name>] blocks (REQ-4):
+    // per-slot PWM frequency, current-sense parameters, and shared sleep-pin index.
+    let driver_slots = board.motor_driver_slots();
+    code.push_str("#[derive(Debug, Clone, Copy, PartialEq)]\n");
+    code.push_str("pub struct DriverSlotMeta {\n");
     code.push_str("    pub name: &'static str,\n");
     code.push_str("    pub driver_type: &'static str,\n");
     code.push_str("    pub topology: &'static str,\n");
     code.push_str("    pub channel_start: usize,\n");
     code.push_str("    pub channel_count: usize,\n");
+    code.push_str("    pub pwm_frequency_hz: u32,\n");
+    code.push_str("    pub current_sense: &'static str,\n");
+    code.push_str("    pub csa_gain: Option<f32>,\n");
+    code.push_str("    pub shunt_ohms: Option<f32>,\n");
+    code.push_str("    pub ripropi_ohms: Option<f32>,\n");
+    code.push_str("    pub shared_sleep_idx: Option<usize>,\n");
     code.push_str("}\n\n");
-    code.push_str("pub const MOTOR_DRIVER_SLOTS: &[MotorDriverSlotMeta] = &[\n");
+    code.push_str("pub const DRIVER_SLOT_METAS: &[DriverSlotMeta] = &[\n");
     let mut ch_cursor = 0usize;
-    for (name, md) in &board.motor_driver {
+    for (slot_idx, (name, md)) in driver_slots.iter().enumerate() {
         let count = md.channel_count();
+        let shared_sleep_idx = board
+            .shared_driver_pin_index(crate::schema::board::SharedPinKind::Sleep, slot_idx);
+        let shared_sleep_str = match shared_sleep_idx {
+            Some(i) => format!("Some({i})"),
+            None => "None".to_string(),
+        };
         code.push_str(&format!(
-            "    MotorDriverSlotMeta {{ name: \"{}\", driver_type: \"{}\", topology: \"{}\", channel_start: {}, channel_count: {} }},\n",
+            "    DriverSlotMeta {{ name: \"{}\", driver_type: \"{}\", topology: \"{}\", channel_start: {}, channel_count: {}, pwm_frequency_hz: {}, current_sense: \"{}\", csa_gain: {}, shunt_ohms: {}, ripropi_ohms: {}, shared_sleep_idx: {} }},\n",
             name.escape_default(),
             md.driver_type.escape_default(),
             md.topology.escape_default(),
             ch_cursor,
-            count
+            count,
+            md.pwm_frequency_hz,
+            md.effective_current_sense().escape_default(),
+            option_f32(md.csa_gain),
+            option_f32(md.shunt_ohms),
+            option_f32(md.ripropi_ohms),
+            shared_sleep_str,
         ));
         ch_cursor += count;
     }
     code.push_str("];\n\n");
-
-    // Primary motor driver PinMeta constants & current sense metadata
-    if let Some(gd) = first_md {
-        code.push_str(&format!("pub const MOTOR_DRIVER_TYPE: &str = \"{}\";\n", gd.driver_type));
-        code.push_str(&format!("pub const MOTOR_DRIVER_TOPOLOGY: &str = \"{}\";\n", gd.topology));
-        code.push_str(&format!("pub const CURRENT_SENSE_TOPOLOGY: &str = \"{}\";\n", gd.effective_current_sense()));
-        code.push_str(&format!("pub const CURRENT_SENSE_CSA_GAIN: Option<f32> = {};\n", option_f32(gd.csa_gain)));
-        code.push_str(&format!("pub const CURRENT_SENSE_RIPROPI_OHMS: Option<f32> = {};\n", option_f32(gd.ripropi_ohms)));
-        code.push_str(&format!("pub const CURRENT_SENSE_SHUNT_OHMS: Option<f32> = {};\n", option_f32(gd.shunt_ohms)));
-        let hi_pins = if !gd.high_pwm_pin.is_empty() {
-            &gd.high_pwm_pin
-        } else {
-            &gd.pwm_pin
-        };
-        code.push_str(&format!("pub const PIN_INH_A: Option<PinMeta> = {};\n", option_pin_meta(&hi_pins.first().cloned())));
-        code.push_str(&format!("pub const PIN_INH_B: Option<PinMeta> = {};\n", option_pin_meta(&hi_pins.get(1).cloned())));
-        code.push_str(&format!("pub const PIN_INH_C: Option<PinMeta> = {};\n", option_pin_meta(&hi_pins.get(2).cloned())));
-        code.push_str(&format!("pub const PIN_INL_A: Option<PinMeta> = {};\n", option_pin_meta(&gd.low_pwm_pin.first().cloned())));
-        code.push_str(&format!("pub const PIN_INL_B: Option<PinMeta> = {};\n", option_pin_meta(&gd.low_pwm_pin.get(1).cloned())));
-        code.push_str(&format!("pub const PIN_INL_C: Option<PinMeta> = {};\n", option_pin_meta(&gd.low_pwm_pin.get(2).cloned())));
-        code.push_str(&format!("pub const PIN_EN_A: Option<PinMeta> = {};\n", option_pin_meta(&gd.en_pin.first().cloned())));
-        code.push_str(&format!("pub const PIN_EN_B: Option<PinMeta> = {};\n", option_pin_meta(&gd.en_pin.get(1).cloned())));
-        code.push_str(&format!("pub const PIN_EN_C: Option<PinMeta> = {};\n", option_pin_meta(&gd.en_pin.get(2).cloned())));
-        code.push_str(&format!("pub const PIN_DRV_SLEEP: Option<PinMeta> = {};\n", option_pin_meta(&gd.sleep_pin)));
-        code.push_str(&format!("pub const PIN_DRV_FAULT: Option<PinMeta> = {};\n", option_pin_meta(&gd.fault_pin)));
-        code.push_str(&format!("pub const PIN_DRV_CS: Option<PinMeta> = {};\n\n", option_pin_meta(&gd.cs_pin)));
-    }
+    code.push_str(&format!(
+        "pub const N_DRIVER_SLOTS: usize = {};\n\n",
+        driver_slots.len()
+    ));
 
     // Communication bus (primary host port + bootloader ports)
     if let Some((_name, host)) = board.primary_host_port() {
@@ -744,6 +738,559 @@ fn emit_py32_bindings(code: &mut String, board: &BarefocBoardConfig) {
         code.push_str(&format!("    pub const TIM1_BASE: usize = 0x4001_2C00;\n"));
     }
     code.push_str("}\n\n");
+}
+
+/// Returns the field name of a shared control pin inside `SharedDriverPins`
+/// (`sleep_0`, `en_1`, `fault_0`, ... ordinal per kind).
+fn shared_pin_field(kind: crate::schema::board::SharedPinKind, ordinal: usize) -> String {
+    let stem = match kind {
+        crate::schema::board::SharedPinKind::Sleep => "sleep",
+        crate::schema::board::SharedPinKind::Enable => "en",
+        crate::schema::board::SharedPinKind::Fault => "fault",
+    };
+    format!("{stem}_{ordinal}")
+}
+
+/// Returns the resolved bus protocol (`"i2c"` / `"i3c"` / `"spi"`) for a sensor bus name.
+fn sensor_bus_protocol(board: &BarefocBoardConfig, bus: &str) -> Option<String> {
+    if let Some(port) = board.communication.get(bus) {
+        return Some(port.protocol.to_ascii_lowercase());
+    }
+    let upper = bus.to_ascii_uppercase();
+    if upper.starts_with("I2C") || upper.starts_with("I3C") {
+        Some("i2c".to_string())
+    } else if upper.starts_with("SPI") {
+        Some("spi".to_string())
+    } else {
+        None
+    }
+}
+
+/// Emits per-slot driver peripheral structs (`DriverSlot{i}Peripherals`), `SharedDriverPins`,
+/// per-bus sensor peripheral structs (`I2cSensorBus{i}Peripherals` / `SpiSensorBus{i}Peripherals`),
+/// the aggregate `BoardPeripherals` + `take_board_peripherals!` macro, and the
+/// `build_motor_channels!` constructor (REQ-4).
+fn emit_per_slot_bindings(code: &mut String, board: &BarefocBoardConfig) {
+    let mcu = board.board.mcu.clone();
+    let driver_slots = board.motor_driver_slots();
+    let shared_groups = board.shared_driver_pins();
+    let shared_spi_cs = collect_shared_spi_cs(&board.sensor, &board.communication);
+
+    // ---- SharedDriverPins: control pins shared across [motor_driver] blocks ----
+    if shared_groups.is_empty() {
+        code.push_str("    /// Placeholder for boards whose `[motor_driver]` blocks share no control pins.\n");
+        code.push_str("    pub struct SharedDriverPins;\n\n");
+        code.push_str("    macro_rules! take_shared_driver_pins {\n");
+        code.push_str("        ($p:expr) => { $crate::bsp::embassy_bsp::SharedDriverPins };\n");
+        code.push_str("    }\n");
+        code.push_str("    pub(crate) use take_shared_driver_pins;\n\n");
+    } else {
+        code.push_str("    /// Control pins (`sleep_pin` / driver-level `en_pin` / `fault_pin`) shared across\n");
+        code.push_str("    /// multiple `[motor_driver]` blocks, instantiated exactly once. Each sharing driver\n");
+        code.push_str("    /// gates its use through a `SharedEnableHandle` bit (`SHARED_SLEEP_HANDLE_BITS`).\n");
+        code.push_str("    pub struct SharedDriverPins {\n");
+        let mut kind_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for g in &shared_groups {
+            let kind_key = format!("{:?}", g.kind);
+            let ordinal = *kind_counts.get(&kind_key).unwrap_or(&0);
+            kind_counts.insert(kind_key, ordinal + 1);
+            let field = shared_pin_field(g.kind, ordinal);
+            let pin = sanitize_ident(&g.spec.pin);
+            code.push_str(&format!(
+                "        pub {field}: Peri<'static, peripherals::{pin}>, // {}\n",
+                g.spec
+            ));
+        }
+        code.push_str("    }\n\n");
+        code.push_str("    macro_rules! take_shared_driver_pins {\n");
+        code.push_str("        ($p:expr) => {\n");
+        code.push_str("            $crate::bsp::embassy_bsp::SharedDriverPins {\n");
+        let mut kind_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for g in &shared_groups {
+            let kind_key = format!("{:?}", g.kind);
+            let ordinal = *kind_counts.get(&kind_key).unwrap_or(&0);
+            kind_counts.insert(kind_key, ordinal + 1);
+            let field = shared_pin_field(g.kind, ordinal);
+            let pin = sanitize_ident(&g.spec.pin);
+            code.push_str(&format!("                {field}: $p.{pin},\n"));
+        }
+        code.push_str("            }\n");
+        code.push_str("        };\n");
+        code.push_str("    }\n");
+        code.push_str("    pub(crate) use take_shared_driver_pins;\n\n");
+    }
+
+    // ---- SharedEnableHandle bits per driver slot (1 << slot_idx) ----
+    code.push_str("    /// `SharedEnableHandle` bit per driver slot for shared sleep pins (`1 << slot_idx`).\n");
+    let n_slots = driver_slots.len();
+    code.push_str(&format!(
+        "    pub const SHARED_SLEEP_HANDLE_BITS: [u8; {n_slots}] = ["
+    ));
+    for slot_idx in 0..n_slots {
+        let bit = if board
+            .shared_driver_pin_index(crate::schema::board::SharedPinKind::Sleep, slot_idx)
+            .is_some()
+        {
+            1u8 << slot_idx
+        } else {
+            0
+        };
+        code.push_str(&format!("{bit}, "));
+    }
+    code.push_str("];\n\n");
+
+    // ---- Per-slot driver peripheral structs ----
+    for (slot_idx, (slot_name, gd)) in driver_slots.iter().enumerate() {
+        let topo = gd.topology.to_ascii_lowercase();
+        let is_shared = |kind: crate::schema::board::SharedPinKind| {
+            board.shared_driver_pin_index(kind, slot_idx).is_some()
+        };
+        let struct_head = |code: &mut String| {
+            code.push_str(&format!(
+                "    /// Typed peripherals for driver slot {slot_idx} (`[motor_driver {slot_name}]`).\n"
+            ));
+            code.push_str(&format!(
+                "    pub struct DriverSlot{slot_idx}Peripherals {{\n"
+            ));
+        };
+        let emit_en_fields = |code: &mut String| {
+            if gd.en_pin.len() >= 3 {
+                for (f, p) in [("a", &gd.en_pin[0]), ("b", &gd.en_pin[1]), ("c", &gd.en_pin[2])] {
+                    let pin = sanitize_ident(&p.pin);
+                    code.push_str(&format!("        pub en_{f}: Peri<'static, peripherals::{pin}>,\n"));
+                }
+            } else if gd.en_pin.len() == 1
+                && !is_shared(crate::schema::board::SharedPinKind::Enable)
+            {
+                let pin = sanitize_ident(&gd.en_pin[0].pin);
+                code.push_str(&format!("        pub en: Peri<'static, peripherals::{pin}>,\n"));
+            }
+        };
+        let emit_en_take = |code: &mut String| {
+            if gd.en_pin.len() >= 3 {
+                for (f, p) in [("a", &gd.en_pin[0]), ("b", &gd.en_pin[1]), ("c", &gd.en_pin[2])] {
+                    let pin = sanitize_ident(&p.pin);
+                    code.push_str(&format!("                en_{f}: $p.{pin},\n"));
+                }
+            } else if gd.en_pin.len() == 1
+                && !is_shared(crate::schema::board::SharedPinKind::Enable)
+            {
+                let pin = sanitize_ident(&gd.en_pin[0].pin);
+                code.push_str(&format!("                en: $p.{pin},\n"));
+            }
+        };
+        let emit_sleep_fault = |code: &mut String, take: bool| {
+            let indent = if take { "                " } else { "        " };
+            let tag = if take { "" } else { "pub " };
+            let mut field = |code: &mut String, name: &str, p: &crate::schema::PinSpec| {
+                let pin = sanitize_ident(&p.pin);
+                if take {
+                    code.push_str(&format!("{indent}{name}: $p.{pin},\n"));
+                } else {
+                    code.push_str(&format!(
+                        "{indent}{tag}{name}: Peri<'static, peripherals::{pin}>,\n"
+                    ));
+                }
+            };
+            if let Some(p) = gd.sleep_pin.as_ref() {
+                if !is_shared(crate::schema::board::SharedPinKind::Sleep) {
+                    field(code, "sleep", p);
+                }
+            }
+            if let Some(p) = gd.fault_pin.as_ref() {
+                if !is_shared(crate::schema::board::SharedPinKind::Fault) {
+                    field(code, "fault", p);
+                }
+            }
+        };
+
+        if topo == "h_bridge" {
+            let (p1, p2, exp_dir) = if !gd.high_pwm_pin.is_empty() {
+                (&gd.high_pwm_pin, &gd.low_pwm_pin, false)
+            } else {
+                (&gd.pwm_pin, &gd.dir_pin, true)
+            };
+            let solved = crate::timer_solver::solve_h_bridges(&mcu, p1, p2, exp_dir)
+                .expect("Valid H-bridge timer assignment");
+            for (j, t) in solved.timers.iter().enumerate() {
+                code.push_str(&format!("    pub type Slot{slot_idx}Timer{j} = peripherals::{t};\n"));
+            }
+            struct_head(code);
+            for j in 0..solved.timers.len() {
+                code.push_str(&format!(
+                    "        pub tim{j}: Peri<'static, Slot{slot_idx}Timer{j}>,\n"
+                ));
+            }
+            for k in 0..p1.len() {
+                let in1 = sanitize_ident(&p1[k].pin);
+                let in2 = sanitize_ident(&p2[k].pin);
+                code.push_str(&format!("        pub ch{k}_in1: Peri<'static, peripherals::{in1}>,\n"));
+                code.push_str(&format!("        pub ch{k}_in2: Peri<'static, peripherals::{in2}>,\n"));
+                if let Some(adc) = gd.current_adc_pin.get(k) {
+                    let apin = sanitize_ident(&adc.pin);
+                    code.push_str(&format!("        pub ch{k}_adc: Peri<'static, peripherals::{apin}>,\n"));
+                }
+            }
+            emit_en_fields(code);
+            emit_sleep_fault(code, false);
+            if let Some(p) = gd.cs_pin.as_ref() {
+                let pin = sanitize_ident(&p.pin);
+                code.push_str(&format!("        pub cs: Peri<'static, peripherals::{pin}>,\n"));
+            }
+            code.push_str("    }\n\n");
+
+            code.push_str(&format!("    macro_rules! take_driver_slot{slot_idx}_peripherals {{\n"));
+            code.push_str("        ($p:expr) => {\n");
+            code.push_str(&format!("            $crate::bsp::embassy_bsp::DriverSlot{slot_idx}Peripherals {{\n"));
+            for (j, t) in solved.timers.iter().enumerate() {
+                code.push_str(&format!("                tim{j}: $p.{t},\n"));
+            }
+            for k in 0..p1.len() {
+                let in1 = sanitize_ident(&p1[k].pin);
+                let in2 = sanitize_ident(&p2[k].pin);
+                code.push_str(&format!("                ch{k}_in1: $p.{in1},\n"));
+                code.push_str(&format!("                ch{k}_in2: $p.{in2},\n"));
+                if let Some(adc) = gd.current_adc_pin.get(k) {
+                    let apin = sanitize_ident(&adc.pin);
+                    code.push_str(&format!("                ch{k}_adc: $p.{apin},\n"));
+                }
+            }
+            emit_en_take(code);
+            emit_sleep_fault(code, true);
+            if let Some(p) = gd.cs_pin.as_ref() {
+                let pin = sanitize_ident(&p.pin);
+                code.push_str(&format!("                cs: $p.{pin},\n"));
+            }
+            code.push_str("            }\n");
+            code.push_str("        };\n");
+            code.push_str("    }\n");
+            code.push_str(&format!(
+                "    pub(crate) use take_driver_slot{slot_idx}_peripherals;\n\n"
+            ));
+        } else if topo == "half_bridge" {
+            let is_6pwm = !gd.high_pwm_pin.is_empty() && !gd.low_pwm_pin.is_empty();
+            let (timer, hi_pins) = if is_6pwm {
+                let s = crate::timer_solver::solve_half_bridge_6pwm(&mcu, &gd.high_pwm_pin, &gd.low_pwm_pin)
+                    .expect("Valid 6-PWM half-bridge timer assignment");
+                (s.timer, gd.high_pwm_pin.clone())
+            } else {
+                let s = crate::timer_solver::solve_half_bridge_3pwm(&mcu, &gd.pwm_pin)
+                    .expect("Valid 3-PWM half-bridge timer assignment");
+                (s.timer, gd.pwm_pin.clone())
+            };
+            code.push_str(&format!("    pub type Slot{slot_idx}Timer = peripherals::{timer};\n"));
+            struct_head(code);
+            code.push_str(&format!(
+                "        pub timer: Peri<'static, Slot{slot_idx}Timer>,\n"
+            ));
+            let mut take_lines = Vec::new();
+            for (f, p) in [
+                ("inh_a", &hi_pins[0]),
+                ("inh_b", &hi_pins[1]),
+                ("inh_c", &hi_pins[2]),
+            ] {
+                let pin = sanitize_ident(&p.pin);
+                code.push_str(&format!("        pub {f}: Peri<'static, peripherals::{pin}>,\n"));
+                take_lines.push((f.to_string(), pin));
+            }
+            if is_6pwm {
+                for (f, p) in [
+                    ("inl_a", &gd.low_pwm_pin[0]),
+                    ("inl_b", &gd.low_pwm_pin[1]),
+                    ("inl_c", &gd.low_pwm_pin[2]),
+                ] {
+                    let pin = sanitize_ident(&p.pin);
+                    code.push_str(&format!("        pub {f}: Peri<'static, peripherals::{pin}>,\n"));
+                    take_lines.push((f.to_string(), pin));
+                }
+            }
+            emit_en_fields(code);
+            emit_sleep_fault(code, false);
+            if let Some(p) = gd.cs_pin.as_ref() {
+                let pin = sanitize_ident(&p.pin);
+                code.push_str(&format!("        pub cs: Peri<'static, peripherals::{pin}>,\n"));
+                take_lines.push(("cs".to_string(), pin));
+            }
+            for (f, p) in [
+                ("spi_bus", gd.spi_bus.as_ref().map(|b| sanitize_ident(b))),
+                ("spi_sck", gd.spi_sck_pin.as_ref().map(|p| sanitize_ident(&p.pin))),
+                ("spi_mosi", gd.spi_mosi_pin.as_ref().map(|p| sanitize_ident(&p.pin))),
+                ("spi_miso", gd.spi_miso_pin.as_ref().map(|p| sanitize_ident(&p.pin))),
+            ] {
+                if let Some(pin) = p {
+                    code.push_str(&format!("        pub {f}: Peri<'static, peripherals::{pin}>,\n"));
+                    take_lines.push((f.to_string(), pin));
+                }
+            }
+            code.push_str("    }\n\n");
+
+            code.push_str(&format!("    macro_rules! take_driver_slot{slot_idx}_peripherals {{\n"));
+            code.push_str("        ($p:expr) => {\n");
+            code.push_str(&format!("            $crate::bsp::embassy_bsp::DriverSlot{slot_idx}Peripherals {{\n"));
+            code.push_str(&format!("                timer: $p.{timer},\n"));
+            for (f, pin) in &take_lines {
+                code.push_str(&format!("                {f}: $p.{pin},\n"));
+            }
+            emit_en_take(code);
+            emit_sleep_fault(code, true);
+            code.push_str("            }\n");
+            code.push_str("        };\n");
+            code.push_str("    }\n");
+            code.push_str(&format!(
+                "    pub(crate) use take_driver_slot{slot_idx}_peripherals;\n\n"
+            ));
+        } else {
+            // stepper
+            let solved = crate::timer_solver::solve_stepper_pwm(&mcu, &gd.pwm_pin)
+                .expect("Valid stepper PWM timer assignment");
+            for (j, t) in solved.timers.iter().enumerate() {
+                code.push_str(&format!("    pub type Slot{slot_idx}Timer{j} = peripherals::{t};\n"));
+            }
+            struct_head(code);
+            for j in 0..solved.timers.len() {
+                code.push_str(&format!(
+                    "        pub tim{j}: Peri<'static, Slot{slot_idx}Timer{j}>,\n"
+                ));
+            }
+            for (k, p) in gd.pwm_pin.iter().enumerate() {
+                let pin = sanitize_ident(&p.pin);
+                code.push_str(&format!("        pub pwm{k}: Peri<'static, peripherals::{pin}>,\n"));
+            }
+            emit_en_fields(code);
+            emit_sleep_fault(code, false);
+            code.push_str("    }\n\n");
+
+            code.push_str(&format!("    macro_rules! take_driver_slot{slot_idx}_peripherals {{\n"));
+            code.push_str("        ($p:expr) => {\n");
+            code.push_str(&format!("            $crate::bsp::embassy_bsp::DriverSlot{slot_idx}Peripherals {{\n"));
+            for (j, t) in solved.timers.iter().enumerate() {
+                code.push_str(&format!("                tim{j}: $p.{t},\n"));
+            }
+            for (k, p) in gd.pwm_pin.iter().enumerate() {
+                let pin = sanitize_ident(&p.pin);
+                code.push_str(&format!("                pwm{k}: $p.{pin},\n"));
+            }
+            emit_en_take(code);
+            emit_sleep_fault(code, true);
+            code.push_str("            }\n");
+            code.push_str("        };\n");
+            code.push_str("    }\n");
+            code.push_str(&format!(
+                "    pub(crate) use take_driver_slot{slot_idx}_peripherals;\n\n"
+            ));
+        }
+    }
+
+    // ---- Per-bus sensor peripheral structs (REQ-4, task 2.2) ----
+    let mut i2c_buses: Vec<(String, String)> = Vec::new();
+    let mut spi_buses: Vec<(String, String)> = Vec::new();
+    for s in board.sensor.values() {
+        let Some(bus) = s.bus.as_deref() else { continue };
+        let proto = sensor_bus_protocol(board, bus);
+        let ident = board
+            .communication
+            .get(bus)
+            .and_then(resolve_comm_peripheral)
+            .unwrap_or_else(|| sanitize_ident(bus));
+        let list = match proto.as_deref() {
+            Some("i2c") | Some("i3c") => &mut i2c_buses,
+            Some("spi") => &mut spi_buses,
+            _ => continue,
+        };
+        if !list.iter().any(|(b, _)| b == bus) {
+            list.push((bus.to_string(), ident));
+        }
+    }
+
+    let mut i2c_emitted: Vec<usize> = Vec::new();
+    for (bus_idx, (bus_name, ident)) in i2c_buses.iter().enumerate() {
+        let port = board.communication.get(bus_name);
+        let first = board
+            .sensor
+            .values()
+            .find(|s| s.bus.as_deref() == Some(bus_name.as_str()));
+        let scl = port
+            .and_then(|p| p.primary_tx_scl_pin())
+            .or_else(|| first.and_then(|s| s.clk_pin.as_ref()));
+        let sda = port
+            .and_then(|p| p.primary_rx_sda_pin())
+            .or_else(|| first.and_then(|s| s.data_pin.as_ref()));
+        let (Some(scl), Some(sda)) = (scl, sda) else { continue };
+        code.push_str(&format!(
+            "    /// Typed peripherals for I2C sensor bus {bus_idx} (`{bus_name}`).\n"
+        ));
+        code.push_str(&format!("    pub struct I2cSensorBus{bus_idx}Peripherals {{\n"));
+        code.push_str(&format!("        pub bus: Peri<'static, peripherals::{ident}>,\n"));
+        let scl_i = sanitize_ident(&scl.pin);
+        let sda_i = sanitize_ident(&sda.pin);
+        code.push_str(&format!("        pub scl: Peri<'static, peripherals::{scl_i}>,\n"));
+        code.push_str(&format!("        pub sda: Peri<'static, peripherals::{sda_i}>,\n"));
+        code.push_str("    }\n\n");
+        code.push_str(&format!("    macro_rules! take_i2c_sensor_bus{bus_idx}_peripherals {{\n"));
+        code.push_str("        ($p:expr) => {\n");
+        code.push_str(&format!("            $crate::bsp::embassy_bsp::I2cSensorBus{bus_idx}Peripherals {{\n"));
+        code.push_str(&format!("                bus: $p.{ident},\n"));
+        code.push_str(&format!("                scl: $p.{scl_i},\n"));
+        code.push_str(&format!("                sda: $p.{sda_i},\n"));
+        code.push_str("            }\n");
+        code.push_str("        };\n");
+        code.push_str("    }\n");
+        code.push_str(&format!(
+            "    pub(crate) use take_i2c_sensor_bus{bus_idx}_peripherals;\n\n"
+        ));
+        i2c_emitted.push(bus_idx);
+    }
+
+    let mut spi_emitted: Vec<usize> = Vec::new();
+    for (bus_idx, (bus_name, ident)) in spi_buses.iter().enumerate() {
+        let port = board.communication.get(bus_name);
+        let first = board
+            .sensor
+            .values()
+            .find(|s| s.bus.as_deref() == Some(bus_name.as_str()));
+        let sck = port
+            .and_then(|p| p.sck_pin.as_ref())
+            .or_else(|| first.and_then(|s| s.clk_pin.as_ref()));
+        let miso = port
+            .and_then(|p| p.miso_pin.as_ref())
+            .or_else(|| first.and_then(|s| s.data_pin.as_ref()));
+        let mosi = port
+            .and_then(|p| p.mosi_pin.as_ref())
+            .or_else(|| first.and_then(|s| s.mosi_pin.as_ref()));
+        let (Some(sck), Some(miso)) = (sck, miso) else { continue };
+        code.push_str(&format!(
+            "    /// Typed peripherals for SPI sensor bus {bus_idx} (`{bus_name}`).\n"
+        ));
+        code.push_str(&format!("    pub struct SpiSensorBus{bus_idx}Peripherals {{\n"));
+        code.push_str(&format!("        pub bus: Peri<'static, peripherals::{ident}>,\n"));
+        let sck_i = sanitize_ident(&sck.pin);
+        let miso_i = sanitize_ident(&miso.pin);
+        code.push_str(&format!("        pub sck: Peri<'static, peripherals::{sck_i}>,\n"));
+        code.push_str(&format!("        pub miso: Peri<'static, peripherals::{miso_i}>,\n"));
+        let mut mosi_take = String::new();
+        if let Some(m) = mosi {
+            let mosi_i = sanitize_ident(&m.pin);
+            code.push_str(&format!("        pub mosi: Peri<'static, peripherals::{mosi_i}>,\n"));
+            mosi_take = format!("                mosi: $p.{mosi_i},\n");
+        }
+        // A bus with a single chip-select owner keeps its CS in the per-bus struct
+        // so the runner can build the sensor without a shared-CS handle.
+        let bus_has_shared_cs = shared_spi_cs.iter().any(|(b, _, _)| *b == bus_name);
+        let mut cs_take = String::new();
+        if !bus_has_shared_cs {
+            if let Some(cs) = first.and_then(|s| s.cs_pin.as_ref()) {
+                let cs_i = sanitize_ident(&cs.pin);
+                code.push_str(&format!("        pub cs: Peri<'static, peripherals::{cs_i}>,\n"));
+                cs_take = format!("                cs: $p.{cs_i},\n");
+            }
+        }
+        code.push_str("    }\n\n");
+        code.push_str(&format!("    macro_rules! take_spi_sensor_bus{bus_idx}_peripherals {{\n"));
+        code.push_str("        ($p:expr) => {\n");
+        code.push_str(&format!("            $crate::bsp::embassy_bsp::SpiSensorBus{bus_idx}Peripherals {{\n"));
+        code.push_str(&format!("                bus: $p.{ident},\n"));
+        code.push_str(&format!("                sck: $p.{sck_i},\n"));
+        code.push_str(&format!("                miso: $p.{miso_i},\n"));
+        code.push_str(&mosi_take);
+        code.push_str(&cs_take);
+        code.push_str("            }\n");
+        code.push_str("        };\n");
+        code.push_str("    }\n");
+        code.push_str(&format!(
+            "    pub(crate) use take_spi_sensor_bus{bus_idx}_peripherals;\n\n"
+        ));
+        spi_emitted.push(bus_idx);
+    }
+
+    // ---- Aggregate BoardPeripherals + take_board_peripherals! (REQ-4) ----
+    let slot_tuple_type: Vec<String> = (0..driver_slots.len())
+        .map(|i| format!("DriverSlot{i}Peripherals"))
+        .collect();
+    let i2c_tuple_type: Vec<String> = i2c_emitted
+        .iter()
+        .map(|i| format!("I2cSensorBus{i}Peripherals"))
+        .collect();
+    let spi_tuple_type: Vec<String> = spi_emitted
+        .iter()
+        .map(|i| format!("SpiSensorBus{i}Peripherals"))
+        .collect();
+    let fmt_tuple = |items: &[String]| -> String {
+        match items {
+            [] => "()".to_string(),
+            [one] => format!("({one},)"),
+            many => format!("({})", many.join(", ")),
+        }
+    };
+    code.push_str("    /// All board peripherals in one take-once aggregate (REQ-4).\n");
+    code.push_str("    pub struct BoardPeripherals {\n");
+    code.push_str(&format!(
+        "        pub slots: {},\n",
+        fmt_tuple(&slot_tuple_type)
+    ));
+    code.push_str("        pub shared: SharedDriverPins,\n");
+    code.push_str(&format!(
+        "        pub i2c_sensor_buses: {},\n",
+        fmt_tuple(&i2c_tuple_type)
+    ));
+    code.push_str(&format!(
+        "        pub spi_sensor_buses: {},\n",
+        fmt_tuple(&spi_tuple_type)
+    ));
+    code.push_str("    }\n\n");
+    code.push_str("    macro_rules! take_board_peripherals {\n");
+    code.push_str("        ($p:expr) => {\n");
+    code.push_str("            $crate::bsp::embassy_bsp::BoardPeripherals {\n");
+    if driver_slots.is_empty() {
+        code.push_str("                slots: (),\n");
+    } else {
+        code.push_str("                slots: (\n");
+        for i in 0..driver_slots.len() {
+            code.push_str(&format!(
+                "                    $crate::bsp::embassy_bsp::take_driver_slot{i}_peripherals!($p),\n"
+            ));
+        }
+        code.push_str("                ),\n");
+    }
+    code.push_str("                shared: $crate::bsp::embassy_bsp::take_shared_driver_pins!($p),\n");
+    if i2c_emitted.is_empty() {
+        code.push_str("                i2c_sensor_buses: (),\n");
+    } else {
+        code.push_str("                i2c_sensor_buses: (\n");
+        for i in &i2c_emitted {
+            code.push_str(&format!(
+                "                    $crate::bsp::embassy_bsp::take_i2c_sensor_bus{i}_peripherals!($p),\n"
+            ));
+        }
+        code.push_str("                ),\n");
+    }
+    if spi_emitted.is_empty() {
+        code.push_str("                spi_sensor_buses: (),\n");
+    } else {
+        code.push_str("                spi_sensor_buses: (\n");
+        for i in &spi_emitted {
+            code.push_str(&format!(
+                "                    $crate::bsp::embassy_bsp::take_spi_sensor_bus{i}_peripherals!($p),\n"
+            ));
+        }
+        code.push_str("                ),\n");
+    }
+    code.push_str("            }\n");
+    code.push_str("        };\n");
+    code.push_str("    }\n");
+    code.push_str("    pub(crate) use take_board_peripherals;\n\n");
+
+    // ---- build_motor_channels! (REQ-4, task 2.3) ----
+    code.push_str("    /// Compile-time constructor returning `[MotorChannel; N_MOTORS]` (task 2.3).\n");
+    code.push_str("    ///\n");
+    code.push_str("    /// Delegates to the unified runner's `assemble_motor_channels!` macro, whose\n");
+    code.push_str("    /// `#[cfg(has_*)]`-gated arms build one `MotorChannel` variant per\n");
+    code.push_str("    /// `[motor_driver <name>]` slot from the generated typed/per-slot bindings.\n");
+    code.push_str("    macro_rules! build_motor_channels {\n");
+    code.push_str("        ($p:expr, $freq_hz:expr) => {{\n");
+    code.push_str("            $crate::runners::motor_channel::assemble_motor_channels!($p, $freq_hz)\n");
+    code.push_str("        }};\n");
+    code.push_str("    }\n");
+    code.push_str("    pub(crate) use build_motor_channels;\n\n");
 }
 
 fn emit_embassy_stm32_bindings(
@@ -1398,216 +1945,9 @@ fn emit_embassy_stm32_bindings(
         code.push_str("    pub(crate) use set_dc_pwm_frequency_hz;\n\n");
     }
 
-    let half_bridge_drivers = board.motor_drivers_by_topology("half_bridge");
-    if half_bridge_drivers.len() == 1 {
-        let (_gd_name, gd) = half_bridge_drivers[0];
-        let is_6pwm = !gd.high_pwm_pin.is_empty() && !gd.low_pwm_pin.is_empty();
-        let (timer, hi_pins) = if is_6pwm {
-            let s = crate::timer_solver::solve_half_bridge_6pwm(
-                &board.board.mcu,
-                &gd.high_pwm_pin,
-                &gd.low_pwm_pin,
-            )
-            .expect("Valid 6-PWM half-bridge timer assignment");
-            (s.timer, &gd.high_pwm_pin)
-        } else {
-            let s = crate::timer_solver::solve_half_bridge_3pwm(
-                &board.board.mcu,
-                &gd.pwm_pin,
-            )
-            .expect("Valid 3-PWM half-bridge timer assignment");
-            (s.timer, &gd.pwm_pin)
-        };
-
-        let inh_a = sanitize_ident(&hi_pins[0].pin);
-        let inh_b = sanitize_ident(&hi_pins[1].pin);
-        let inh_c = sanitize_ident(&hi_pins[2].pin);
-
-        code.push_str("    pub struct MotorDriverPeripherals {\n");
-        code.push_str(&format!("        pub timer: Peri<'static, peripherals::{timer}>,\n"));
-        code.push_str(&format!("        pub inh_a: Peri<'static, peripherals::{inh_a}>,\n"));
-        code.push_str(&format!("        pub inh_b: Peri<'static, peripherals::{inh_b}>,\n"));
-        code.push_str(&format!("        pub inh_c: Peri<'static, peripherals::{inh_c}>,\n"));
-        if is_6pwm {
-            let inl_a = sanitize_ident(&gd.low_pwm_pin[0].pin);
-            let inl_b = sanitize_ident(&gd.low_pwm_pin[1].pin);
-            let inl_c = sanitize_ident(&gd.low_pwm_pin[2].pin);
-            code.push_str(&format!("        pub inl_a: Peri<'static, peripherals::{inl_a}>,\n"));
-            code.push_str(&format!("        pub inl_b: Peri<'static, peripherals::{inl_b}>,\n"));
-            code.push_str(&format!("        pub inl_c: Peri<'static, peripherals::{inl_c}>,\n"));
-        }
-        if gd.en_pin.len() >= 3 {
-            let en_a = sanitize_ident(&gd.en_pin[0].pin);
-            let en_b = sanitize_ident(&gd.en_pin[1].pin);
-            let en_c = sanitize_ident(&gd.en_pin[2].pin);
-            code.push_str(&format!("        pub en_a: Peri<'static, peripherals::{en_a}>,\n"));
-            code.push_str(&format!("        pub en_b: Peri<'static, peripherals::{en_b}>,\n"));
-            code.push_str(&format!("        pub en_c: Peri<'static, peripherals::{en_c}>,\n"));
-        }
-        if let Some(p) = gd.sleep_pin.as_ref() {
-            let pin = sanitize_ident(&p.pin);
-            code.push_str(&format!("        pub sleep: Peri<'static, peripherals::{pin}>,\n"));
-        }
-        if let Some(p) = gd.cs_pin.as_ref() {
-            let pin = sanitize_ident(&p.pin);
-            code.push_str(&format!("        pub cs: Peri<'static, peripherals::{pin}>,\n"));
-        }
-        if let Some(bus) = gd.spi_bus.as_ref() {
-            let b = sanitize_ident(bus);
-            code.push_str(&format!("        pub spi_bus: Peri<'static, peripherals::{b}>,\n"));
-        }
-        if let Some(p) = gd.spi_sck_pin.as_ref() {
-            let pin = sanitize_ident(&p.pin);
-            code.push_str(&format!("        pub spi_sck: Peri<'static, peripherals::{pin}>,\n"));
-        }
-        if let Some(p) = gd.spi_mosi_pin.as_ref() {
-            let pin = sanitize_ident(&p.pin);
-            code.push_str(&format!("        pub spi_mosi: Peri<'static, peripherals::{pin}>,\n"));
-        }
-        if let Some(p) = gd.spi_miso_pin.as_ref() {
-            let pin = sanitize_ident(&p.pin);
-            code.push_str(&format!("        pub spi_miso: Peri<'static, peripherals::{pin}>,\n"));
-        }
-        code.push_str("    }\n\n");
-
-        code.push_str("    macro_rules! take_motor_driver_peripherals {\n");
-        code.push_str("        ($p:expr) => {\n");
-        code.push_str("            $crate::bsp::embassy_bsp::MotorDriverPeripherals {\n");
-        code.push_str(&format!("                timer: $p.{timer},\n"));
-        code.push_str(&format!("                inh_a: $p.{inh_a},\n"));
-        code.push_str(&format!("                inh_b: $p.{inh_b},\n"));
-        code.push_str(&format!("                inh_c: $p.{inh_c},\n"));
-        if is_6pwm {
-            let inl_a = sanitize_ident(&gd.low_pwm_pin[0].pin);
-            let inl_b = sanitize_ident(&gd.low_pwm_pin[1].pin);
-            let inl_c = sanitize_ident(&gd.low_pwm_pin[2].pin);
-            code.push_str(&format!("                inl_a: $p.{inl_a},\n"));
-            code.push_str(&format!("                inl_b: $p.{inl_b},\n"));
-            code.push_str(&format!("                inl_c: $p.{inl_c},\n"));
-        }
-        if gd.en_pin.len() >= 3 {
-            let en_a = sanitize_ident(&gd.en_pin[0].pin);
-            let en_b = sanitize_ident(&gd.en_pin[1].pin);
-            let en_c = sanitize_ident(&gd.en_pin[2].pin);
-            code.push_str(&format!("                en_a: $p.{en_a},\n"));
-            code.push_str(&format!("                en_b: $p.{en_b},\n"));
-            code.push_str(&format!("                en_c: $p.{en_c},\n"));
-        }
-        if let Some(p) = gd.sleep_pin.as_ref() {
-            let pin = sanitize_ident(&p.pin);
-            code.push_str(&format!("                sleep: $p.{pin},\n"));
-        }
-        if let Some(p) = gd.cs_pin.as_ref() {
-            let pin = sanitize_ident(&p.pin);
-            code.push_str(&format!("                cs: $p.{pin},\n"));
-        }
-        if let Some(bus) = gd.spi_bus.as_ref() {
-            let b = sanitize_ident(bus);
-            code.push_str(&format!("                spi_bus: $p.{b},\n"));
-        }
-        if let Some(p) = gd.spi_sck_pin.as_ref() {
-            let pin = sanitize_ident(&p.pin);
-            code.push_str(&format!("                spi_sck: $p.{pin},\n"));
-        }
-        if let Some(p) = gd.spi_mosi_pin.as_ref() {
-            let pin = sanitize_ident(&p.pin);
-            code.push_str(&format!("                spi_mosi: $p.{pin},\n"));
-        }
-        if let Some(p) = gd.spi_miso_pin.as_ref() {
-            let pin = sanitize_ident(&p.pin);
-            code.push_str(&format!("                spi_miso: $p.{pin},\n"));
-        }
-        code.push_str("            }\n");
-        code.push_str("        };\n");
-        code.push_str("    }\n");
-        code.push_str("    pub(crate) use take_motor_driver_peripherals;\n\n");
-    } else if half_bridge_drivers.len() > 1 {
-        for (idx, (_gd_name, gd)) in half_bridge_drivers.iter().enumerate() {
-            let is_6pwm = !gd.high_pwm_pin.is_empty() && !gd.low_pwm_pin.is_empty();
-            let (timer, hi_pins) = if is_6pwm {
-                let s = crate::timer_solver::solve_half_bridge_6pwm(
-                    &board.board.mcu,
-                    &gd.high_pwm_pin,
-                    &gd.low_pwm_pin,
-                )
-                .expect("Valid 6-PWM half-bridge timer assignment");
-                (s.timer, &gd.high_pwm_pin)
-            } else {
-                let s = crate::timer_solver::solve_half_bridge_3pwm(
-                    &board.board.mcu,
-                    &gd.pwm_pin,
-                )
-                .expect("Valid 3-PWM half-bridge timer assignment");
-                (s.timer, &gd.pwm_pin)
-            };
-            let inh_a = sanitize_ident(&hi_pins[0].pin);
-            let inh_b = sanitize_ident(&hi_pins[1].pin);
-            let inh_c = sanitize_ident(&hi_pins[2].pin);
-            code.push_str(&format!("    pub struct MotorDriver{idx}Peripherals {{\n"));
-            code.push_str(&format!("        pub timer: Peri<'static, peripherals::{timer}>,\n"));
-            code.push_str(&format!("        pub inh_a: Peri<'static, peripherals::{inh_a}>,\n"));
-            code.push_str(&format!("        pub inh_b: Peri<'static, peripherals::{inh_b}>,\n"));
-            code.push_str(&format!("        pub inh_c: Peri<'static, peripherals::{inh_c}>,\n"));
-            if is_6pwm {
-                let inl_a = sanitize_ident(&gd.low_pwm_pin[0].pin);
-                let inl_b = sanitize_ident(&gd.low_pwm_pin[1].pin);
-                let inl_c = sanitize_ident(&gd.low_pwm_pin[2].pin);
-                code.push_str(&format!("        pub inl_a: Peri<'static, peripherals::{inl_a}>,\n"));
-                code.push_str(&format!("        pub inl_b: Peri<'static, peripherals::{inl_b}>,\n"));
-                code.push_str(&format!("        pub inl_c: Peri<'static, peripherals::{inl_c}>,\n"));
-            }
-            code.push_str("    }\n\n");
-        }
-        code.push_str("    pub struct MotorDriverPeripherals {\n");
-        for idx in 0..half_bridge_drivers.len() {
-            code.push_str(&format!("        pub drv{idx}: MotorDriver{idx}Peripherals,\n"));
-        }
-        code.push_str("    }\n\n");
-        code.push_str("    macro_rules! take_motor_driver_peripherals {\n");
-        code.push_str("        ($p:expr) => {\n");
-        code.push_str("            $crate::bsp::embassy_bsp::MotorDriverPeripherals {\n");
-        for (idx, (_gd_name, gd)) in half_bridge_drivers.iter().enumerate() {
-            let is_6pwm = !gd.high_pwm_pin.is_empty() && !gd.low_pwm_pin.is_empty();
-            let (timer, hi_pins) = if is_6pwm {
-                let s = crate::timer_solver::solve_half_bridge_6pwm(
-                    &board.board.mcu,
-                    &gd.high_pwm_pin,
-                    &gd.low_pwm_pin,
-                )
-                .expect("Valid 6-PWM half-bridge timer assignment");
-                (s.timer, &gd.high_pwm_pin)
-            } else {
-                let s = crate::timer_solver::solve_half_bridge_3pwm(
-                    &board.board.mcu,
-                    &gd.pwm_pin,
-                )
-                .expect("Valid 3-PWM half-bridge timer assignment");
-                (s.timer, &gd.pwm_pin)
-            };
-            let inh_a = sanitize_ident(&hi_pins[0].pin);
-            let inh_b = sanitize_ident(&hi_pins[1].pin);
-            let inh_c = sanitize_ident(&hi_pins[2].pin);
-            code.push_str(&format!("                drv{idx}: $crate::bsp::embassy_bsp::MotorDriver{idx}Peripherals {{\n"));
-            code.push_str(&format!("                    timer: $p.{timer},\n"));
-            code.push_str(&format!("                    inh_a: $p.{inh_a},\n"));
-            code.push_str(&format!("                    inh_b: $p.{inh_b},\n"));
-            code.push_str(&format!("                    inh_c: $p.{inh_c},\n"));
-            if is_6pwm {
-                let inl_a = sanitize_ident(&gd.low_pwm_pin[0].pin);
-                let inl_b = sanitize_ident(&gd.low_pwm_pin[1].pin);
-                let inl_c = sanitize_ident(&gd.low_pwm_pin[2].pin);
-                code.push_str(&format!("                    inl_a: $p.{inl_a},\n"));
-                code.push_str(&format!("                    inl_b: $p.{inl_b},\n"));
-                code.push_str(&format!("                    inl_c: $p.{inl_c},\n"));
-            }
-            code.push_str("                },\n");
-        }
-        code.push_str("            }\n");
-        code.push_str("        };\n");
-        code.push_str("    }\n");
-        code.push_str("    pub(crate) use take_motor_driver_peripherals;\n\n");
-    }
-
+    // Per-slot driver peripherals, SharedDriverPins, per-bus sensor buses,
+    // BoardPeripherals, and build_motor_channels! (REQ-1..REQ-4).
+    emit_per_slot_bindings(code, board);
     let stepper_drivers = board.motor_drivers_by_topology("stepper");
     if !stepper_drivers.is_empty() {
         let mut all_pwm_pins: Vec<PinSpec> = Vec::new();
@@ -1685,79 +2025,6 @@ fn emit_embassy_stm32_bindings(
             }
         }
         code.push_str("    }\n\n");
-    }
-
-    // Typed Sensor Peripherals (from primary sensor + referenced communication bus if any)
-    if let Some((_sname, primary)) = board.primary_sensor() {
-        if let Some(bus_ref) = primary.bus.as_deref() {
-            let comm_port = board.communication.get(bus_ref);
-            let sensor_bus = comm_port
-                .and_then(resolve_comm_peripheral)
-                .unwrap_or_else(|| sanitize_ident(bus_ref));
-            let clk_pin = primary
-                .clk_pin
-                .as_ref()
-                .or_else(|| comm_port.and_then(|p| p.sck_pin.as_ref()))
-                .or_else(|| comm_port.and_then(|p| p.primary_tx_scl_pin()));
-            let data_pin = primary
-                .data_pin
-                .as_ref()
-                .or_else(|| comm_port.and_then(|p| p.miso_pin.as_ref()))
-                .or_else(|| comm_port.and_then(|p| p.primary_rx_sda_pin()));
-            let mosi_pin = primary
-                .mosi_pin
-                .as_ref()
-                .or_else(|| comm_port.and_then(|p| p.mosi_pin.as_ref()));
-
-            code.push_str("    pub struct SensorPeripherals {\n");
-            code.push_str(&format!("        pub bus: Peri<'static, peripherals::{sensor_bus}>,\n"));
-            if shared_spi_cs.is_empty() {
-                if let Some(p) = primary.cs_pin.as_ref() {
-                    let pin = sanitize_ident(&p.pin);
-                    code.push_str(&format!("        pub cs: Peri<'static, peripherals::{pin}>,\n"));
-                }
-            }
-            if let Some(p) = clk_pin {
-                let pin = sanitize_ident(&p.pin);
-                code.push_str(&format!("        pub clk: Peri<'static, peripherals::{pin}>,\n"));
-            }
-            if let Some(p) = data_pin {
-                let pin = sanitize_ident(&p.pin);
-                code.push_str(&format!("        pub data: Peri<'static, peripherals::{pin}>,\n"));
-            }
-            if let Some(p) = mosi_pin {
-                let pin = sanitize_ident(&p.pin);
-                code.push_str(&format!("        pub mosi: Peri<'static, peripherals::{pin}>,\n"));
-            }
-            code.push_str("    }\n\n");
-
-            code.push_str("    macro_rules! take_sensor_peripherals {\n");
-            code.push_str("        ($p:expr) => {\n");
-            code.push_str("            $crate::bsp::embassy_bsp::SensorPeripherals {\n");
-            code.push_str(&format!("                bus: $p.{sensor_bus},\n"));
-            if shared_spi_cs.is_empty() {
-                if let Some(p) = primary.cs_pin.as_ref() {
-                    let pin = sanitize_ident(&p.pin);
-                    code.push_str(&format!("                cs: $p.{pin},\n"));
-                }
-            }
-            if let Some(p) = clk_pin {
-                let pin = sanitize_ident(&p.pin);
-                code.push_str(&format!("                clk: $p.{pin},\n"));
-            }
-            if let Some(p) = data_pin {
-                let pin = sanitize_ident(&p.pin);
-                code.push_str(&format!("                data: $p.{pin},\n"));
-            }
-            if let Some(p) = mosi_pin {
-                let pin = sanitize_ident(&p.pin);
-                code.push_str(&format!("                mosi: $p.{pin},\n"));
-            }
-            code.push_str("            }\n");
-            code.push_str("        };\n");
-            code.push_str("    }\n");
-            code.push_str("    pub(crate) use take_sensor_peripherals;\n\n");
-        }
     }
 
     // Early safe startup pin macro
@@ -1889,7 +2156,13 @@ mod tests {
         let code = generate_bsp_rust_code(&board);
         assert!(code.contains("pub const BOARD_NAME: &str = \"miniata-stm32h5\";"));
         assert!(code.contains("pub const POLE_PAIRS: u8 = 7;"));
-        assert!(code.contains("pub const PWM_FREQUENCY_HZ: u32 = 24000;"));
+        // first_md globals are retired: PWM frequency lives in per-slot DRIVER_SLOT_METAS.
+        assert!(!code.contains("pub const PWM_FREQUENCY_HZ"));
+        assert!(code.contains("pub struct DriverSlotMeta"));
+        assert!(code.contains(
+            "pwm_frequency_hz: 24000, current_sense: \"lowside\", csa_gain: Some(0.250000f32)"
+        ));
+        assert!(code.contains("pub const DRIVER_SLOT_METAS: &[DriverSlotMeta]"));
         assert!(code.contains("pub const INITIAL_PINS: &[&str]"));
         assert!(code.contains("\"!PB15\""));
         assert!(code.contains("macro_rules! apply_initial_pins"));
@@ -1897,9 +2170,18 @@ mod tests {
         assert!(code.contains("runtime_configurable: false, supported_mask: 0x0020"));
         assert!(code.contains("pub const SAFETY_CONFIG: SafetyConfig"));
         assert!(code.contains("pub const RUNTIME_DEFAULTS: RuntimeDefaults"));
-        assert!(code.contains("pub const PIN_INH_A: Option<PinMeta> = Some(PinMeta { name: \"PB5\", inverted: false, pull: PinPull::None });"));
-        assert!(code.contains("pub const PIN_DRV_FAULT: Option<PinMeta> = Some(PinMeta { name: \"PB12\", inverted: true, pull: PinPull::Up });"));
         assert!(code.contains("pub mod embassy_bsp"));
+        // Per-slot half-bridge peripherals replace the single-driver MotorDriverPeripherals.
+        assert!(!code.contains("pub struct MotorDriverPeripherals"));
+        assert!(code.contains("pub struct DriverSlot0Peripherals"));
+        assert!(code.contains("macro_rules! take_driver_slot0_peripherals"));
+        assert!(code.contains("pub struct BoardPeripherals"));
+        assert!(code.contains("macro_rules! take_board_peripherals"));
+        assert!(code.contains("macro_rules! build_motor_channels"));
+        // miniata's sensor bus is the raw `SPI2` peripheral -> per-bus SPI struct.
+        assert!(code.contains("pub struct SpiSensorBus0Peripherals"));
+        assert!(code.contains("macro_rules! take_spi_sensor_bus0_peripherals"));
+        assert!(!code.contains("pub struct SensorPeripherals"));
         assert!(code.contains("pub inh_a: Peri<'static, peripherals::PB5>"));
         assert!(code.contains("pub en_a: Peri<'static, peripherals::PB1>"));
         assert!(code.contains("pub fn create_default_control_table() -> [u8; 512]"));
@@ -2050,17 +2332,23 @@ cs_pin: !PA15
         let fishy = parse_barefoc_cfg(&fishy_cfg).unwrap();
         let fishy_code = generate_bsp_rust_code(&fishy);
         assert!(fishy_code.contains("pub const N_MOTORS: usize = 4;"));
-        assert!(fishy_code.contains("pub const N_SENSORS: usize = 3;"));
+        assert!(fishy_code.contains("pub const N_SENSORS: usize = 4;"));
         assert!(fishy_code.contains("pub const N_JOINTS: usize = 4;"));
-        assert!(fishy_code.contains("pub const MAX_SENSOR_SLOTS: usize = 3;"));
-        assert!(fishy_code.contains("pub const PWM_FREQUENCY_HZ: u32 = 24000;"));
+        assert!(fishy_code.contains("pub const MAX_SENSOR_SLOTS: usize = 4;"));
+        assert!(fishy_code.contains("pub struct DriverSlot0Peripherals"));
+        assert!(fishy_code.contains("pub struct DriverSlot3Peripherals"));
+        assert!(fishy_code.contains("pwm_frequency_hz: 24000, current_sense: \"lowside\""));
+        assert!(fishy_code.contains("pub const SHARED_SLEEP_HANDLE_BITS: [u8; 4]"));
         assert!(fishy_code.contains("pub const SENSOR_CANDIDATE_ADDRS: &[u8] = &[0x35, 0x22, 0x78, 0x44];"));
         assert!(fishy_code.contains("pub struct DcMotorDriverPeripherals"));
         assert!(fishy_code.contains("pub enum DcChannelDriver"));
         assert!(fishy_code.contains("macro_rules! build_dc_drivers"));
         assert!(fishy_code.contains("pub type PwmTimer0 = peripherals::TIM1;"));
         assert!(fishy_code.contains("pub type PwmTimer1 = peripherals::TIM3;"));
-        assert!(fishy_code.contains("pub struct SensorBusPeripherals"));
+        assert!(fishy_code.contains("pub struct I2cSensorBus0Peripherals"));
+        assert!(fishy_code.contains("macro_rules! take_i2c_sensor_bus0_peripherals"));
+        assert!(fishy_code.contains("pub struct BoardPeripherals"));
+        assert!(fishy_code.contains("macro_rules! take_board_peripherals"));
         assert!(fishy_code.contains("pub struct StatusLedPeripherals"));
         assert!(fishy_code.contains("pub struct VbusAdcPeripherals"));
         assert!(!fishy_code.contains("pub struct DebugUartPeripherals"));
@@ -2072,7 +2360,9 @@ cs_pin: !PA15
         let micro = parse_barefoc_cfg(&micro_cfg).unwrap();
         let micro_code = generate_bsp_rust_code(&micro);
         assert!(micro_code.contains("pub const VBUS_DIVIDER_SCALE: f32 = 11.000000f32;"));
-        assert!(micro_code.contains("pub const PWM_FREQUENCY_HZ: u32 = 24000;"));
+        assert!(micro_code.contains("pub struct DriverSlot0Peripherals"));
+        assert!(micro_code.contains("pwm_frequency_hz: 24000, current_sense: \"none\""));
+        assert!(micro_code.contains("pub struct SpiSensorBus0Peripherals"));
         assert!(micro_code.contains("pub struct StatusLedPeripherals"));
         assert!(micro_code.contains("pub struct VbusAdcPeripherals"));
 
@@ -2242,11 +2532,11 @@ low_pwm_pin: PB0
 [motor_driver m1]
 type: generic_2pwm
 high_pwm_pin: PA8
-low_pwm_pin: PB15
+low_pwm_pin: PB5
 
 [motor_driver stp0]
 type: stepper_4pwm
-pwm_pin: PA6, PA7, PB1, PB5
+pwm_pin: PA6, PA7, PB1, PA11
 
 [communication sensor_bus]
 protocol: i2c
@@ -2262,7 +2552,10 @@ motor: 0
         let bm = parse_barefoc_cfg(cfg_multi).unwrap();
         let cm = generate_bsp_rust_code(&bm);
         assert!(cm.contains("pub const N_MOTORS: usize = 3;"));
-        assert!(cm.contains("MOTOR_DRIVER_SLOTS"));
+        assert!(cm.contains("DRIVER_SLOT_METAS"));
+        assert!(cm.contains("pub struct DriverSlot1Peripherals"));
+        assert!(cm.contains("pub struct DriverSlot2Peripherals"));
+        assert!(cm.contains("macro_rules! build_motor_channels"));
         assert!(cm.contains("DcMotorDriverPeripherals"));
         assert!(cm.contains("StepperDriverPeripherals"));
         assert!(cm.contains("StepperDriver4PWM"));

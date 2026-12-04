@@ -1126,3 +1126,255 @@ max_mod_index: 0.90
             "sensorless_ortega"
         );
     }
+
+    #[cfg(feature = "foc")]
+    const HYBRID_CFG: &str = r#"
+[board]
+name: hybrid-test
+mcu: stm32g431cb
+
+[communication sensor_bus]
+protocol: i2c
+role: master
+scl_pin: PB8
+sda_pin: PB9
+
+[safety]
+max_voltage: 12.0
+
+[motor_driver dc0]
+type: drv8411a
+topology: h_bridge
+high_pwm_pin: PA6
+low_pwm_pin: PB6
+sleep_pin: !PB15
+fault_pin: ^PA3
+
+[motor_driver bldc0]
+type: drv8311
+topology: half_bridge
+pwm_pin: PA8, PA9, PA10
+sleep_pin: !PB15
+fault_pin: ^PA3
+
+[kinematics arm]
+type: 2dof
+motors: dc0, bldc0
+
+[sensor s0]
+type: tmag5273
+bus: sensor_bus
+"#;
+
+    /// REQ-1 + REQ-4: hybrid DC + BLDC board with symbolic `[kinematics]` motor refs,
+    /// shared `sleep_pin` / `fault_pin`, per-slot peripherals, and per-bus sensor structs.
+    #[cfg(feature = "foc")]
+    #[test]
+    fn symbolic_kinematics_and_hybrid_board_parse() {
+        let cfg = parse_barefoc_cfg(HYBRID_CFG).expect("hybrid cfg should parse");
+
+        // Symbolic refs resolve to declaration-order slot channel indices.
+        assert_eq!(cfg.kinematics["arm"].motors, vec![0, 1]);
+        assert_eq!(cfg.kinematics_coupling_mask, 0x01);
+        assert_eq!(cfg.kinematics_sensor_map, [0, 1, 2, 3]);
+
+        let generated = crate::codegen::generate_bsp_rust_code(&cfg);
+        assert!(generated.contains("motors: &[0, 1]"), "KINEMATICS_JOINTS motors");
+
+        // Per-slot peripherals for both topologies.
+        assert!(generated.contains("pub struct DriverSlot0Peripherals"));
+        assert!(generated.contains("pub struct DriverSlot1Peripherals"));
+        assert!(generated.contains("pub ch0_in1: Peri<'static, peripherals::PA6>"));
+        assert!(generated.contains("pub type Slot1Timer = peripherals::TIM1;"));
+        assert!(generated.contains("pub timer: Peri<'static, Slot1Timer>"));
+
+        // Shared sleep/fault pins are emitted exactly once in SharedDriverPins,
+        // with SharedEnableHandle bits 0x01 / 0x02 per sharing slot.
+        assert!(generated.contains("pub struct SharedDriverPins"));
+        assert!(generated.contains("pub sleep_0: Peri<'static, peripherals::PB15>"));
+        assert!(generated.contains("pub fault_0: Peri<'static, peripherals::PA3>"));
+        assert!(generated.contains("SHARED_SLEEP_HANDLE_BITS: [u8; 2] = [1, 2"));
+        assert_eq!(
+            generated.match_indices("shared_sleep_idx: Some(0)").count(),
+            2,
+            "both slots share sleep group 0 in DRIVER_SLOT_METAS"
+        );
+        // Shared pins must not be duplicated into per-slot structs.
+        assert!(!generated.contains("pub sleep: Peri"));
+        assert!(!generated.contains("pub fault: Peri"));
+
+        // Aggregate BoardPeripherals + build_motor_channels! constructor.
+        assert!(generated.contains("pub struct BoardPeripherals"));
+        assert!(generated.contains("macro_rules! take_board_peripherals"));
+        assert!(generated.contains("macro_rules! build_motor_channels"));
+
+        // Per-bus sensor peripherals for the declared I2C bus.
+        assert!(generated.contains("pub struct I2cSensorBus0Peripherals"));
+        assert!(generated.contains("macro_rules! take_i2c_sensor_bus0_peripherals"));
+        assert!(generated.contains("pub scl: Peri<'static, peripherals::PB8>"));
+        assert!(generated.contains("pub sda: Peri<'static, peripherals::PB9>"));
+    }
+
+    /// REQ-1: `<name>:<ch>` channel selectors and bare driver names resolve numerically;
+    /// numeric indices keep working.
+    #[cfg(feature = "foc")]
+    #[test]
+    fn kinematics_channel_selector_and_numeric_refs() {
+        let cfg_str = r#"
+[board]
+name: quad-test
+mcu: stm32h503kbu6
+
+[safety]
+max_voltage: 12.0
+
+[motor_driver quad]
+type: generic_2pwm
+topology: h_bridge
+high_pwm_pin: PA9, PA8
+low_pwm_pin: PB0, PB15
+
+[motor_driver aux]
+type: generic_1pwm
+topology: h_bridge
+pwm_pin: PA6
+dir_pin: PA7
+
+[kinematics base]
+type: 1dof
+motor: quad:1
+
+[kinematics grip]
+type: 2dof
+motors: quad:0, aux
+
+[sensor s0]
+type: virtual
+"#;
+        let cfg = parse_barefoc_cfg(cfg_str).expect("channel selector cfg");
+        assert_eq!(cfg.kinematics["base"].motor, Some(1));
+        assert_eq!(cfg.kinematics["grip"].motors, vec![0, 2]);
+
+        let unknown = cfg_str.replace("motor: quad:1", "motor: nosuch");
+        let err = parse_barefoc_cfg(&unknown).unwrap_err();
+        assert!(err.contains("unknown [motor_driver nosuch]"), "got: {err}");
+
+        let bad_ch = cfg_str.replace("motor: quad:1", "motor: quad:2");
+        let err2 = parse_barefoc_cfg(&bad_ch).unwrap_err();
+        assert!(err2.contains("selects channel 2"), "got: {err2}");
+    }
+
+    /// REQ-2 (conflict): a `sleep_pin` polarity mismatch across `[motor_driver]` blocks
+    /// must fail parsing with a clear error.
+    #[cfg(feature = "foc")]
+    #[test]
+    fn reject_shared_sleep_pin_polarity_mismatch() {
+        let inverted_mismatch = HYBRID_CFG.replace(
+            "pwm_pin: PA8, PA9, PA10\nsleep_pin: !PB15",
+            "pwm_pin: PA8, PA9, PA10\nsleep_pin: PB15",
+        );
+        let err = parse_barefoc_cfg(&inverted_mismatch).unwrap_err();
+        assert!(err.contains("mismatched polarity/pull"), "got: {err}");
+        assert!(err.contains("sleep_pin"), "got: {err}");
+
+        let pull_mismatch = HYBRID_CFG.replace(
+            "pwm_pin: PA8, PA9, PA10\nsleep_pin: !PB15",
+            "pwm_pin: PA8, PA9, PA10\nsleep_pin: ^!PB15",
+        );
+        let err2 = parse_barefoc_cfg(&pull_mismatch).unwrap_err();
+        assert!(err2.contains("mismatched polarity/pull"), "got: {err2}");
+    }
+
+    /// REQ-2: PWM, ADC, and SPI CS pins must remain strictly unique across all
+    /// `[motor_driver]` blocks.
+    #[cfg(feature = "foc")]
+    #[test]
+    fn reject_duplicate_pwm_pin_across_drivers() {
+        let dup_pwm = HYBRID_CFG.replace("pwm_pin: PA8, PA9, PA10", "pwm_pin: PA8, PA9, PA6");
+        let dup_pwm = dup_pwm;
+        let err = parse_barefoc_cfg(&dup_pwm).unwrap_err();
+        assert!(err.contains("PWM, ADC, and CS pins must be unique"), "got: {err}");
+    }
+
+    /// REQ-2: shared driver-level `en_pin` (`en_pin.len() == 1`) with matching polarity
+    /// parses and is emitted once in `SharedDriverPins`.
+    #[cfg(feature = "foc")]
+    #[test]
+    fn shared_driver_level_en_pin_deduplicated() {
+        let cfg_str = r#"
+[board]
+name: shared-en
+mcu: stm32h503kbu6
+
+[safety]
+max_voltage: 12.0
+
+[motor_driver a]
+type: generic_1pwm
+topology: h_bridge
+pwm_pin: PA9
+dir_pin: PA7
+en_pin: PC13
+
+[motor_driver b]
+type: generic_1pwm
+topology: h_bridge
+pwm_pin: PA8
+dir_pin: PB5
+en_pin: PC13
+
+[sensor s0]
+type: virtual
+"#;
+        let cfg = parse_barefoc_cfg(cfg_str).expect("shared driver-level en_pin");
+        let groups = cfg.shared_driver_pins();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].kind, crate::schema::board::SharedPinKind::Enable);
+        assert_eq!(groups[0].slots, vec![0, 1]);
+
+        let generated = crate::codegen::generate_bsp_rust_code(&cfg);
+        assert!(generated.contains("pub en_0: Peri<'static, peripherals::PC13>"));
+        assert!(!generated.contains("pub en: Peri"), "en must not be duplicated per slot");
+    }
+
+    /// REQ-3: two `[motor_driver]` blocks mapping different pins onto the same
+    /// `(TIM3, CH1)` must be rejected with a timer-channel conflict error.
+    #[cfg(feature = "foc")]
+    #[test]
+    fn reject_cross_driver_timer_channel_conflict() {
+        let cfg_str = r#"
+[board]
+name: conflict-test
+mcu: stm32h503kbu6
+
+[safety]
+max_voltage: 12.0
+
+[motor_driver a]
+type: generic_2pwm
+topology: h_bridge
+high_pwm_pin: PA6
+low_pwm_pin: PA7
+
+[motor_driver b]
+type: generic_2pwm
+topology: h_bridge
+high_pwm_pin: PB4
+low_pwm_pin: PB5
+
+[sensor s0]
+type: virtual
+"#;
+        let err = parse_barefoc_cfg(cfg_str).unwrap_err();
+        assert!(err.contains("Timer-channel conflict"), "got: {err}");
+        assert!(err.contains("TIM3"), "got: {err}");
+        assert!(err.contains("motor_driver.a"), "got: {err}");
+        assert!(err.contains("motor_driver.b"), "got: {err}");
+
+        // Same board with disjoint timer channels parses cleanly.
+        let fixed = cfg_str.replace(
+            "high_pwm_pin: PB4\nlow_pwm_pin: PB5",
+            "high_pwm_pin: PA8\nlow_pwm_pin: PB15",
+        );
+        parse_barefoc_cfg(&fixed).expect("disjoint timer channels should parse");
+    }
