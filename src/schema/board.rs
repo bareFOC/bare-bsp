@@ -346,7 +346,7 @@ fn default_role_target() -> String {
     "target".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct CommunicationPortConfig {
     #[serde(default)]
     pub protocol: String,
@@ -1389,7 +1389,7 @@ where
 }
 
 /// Named `[sensor.<name>]` instance configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct SensorInstanceConfig {
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub sensor_type: Option<String>,
@@ -1423,6 +1423,42 @@ pub struct SensorInstanceConfig {
     pub cpr: Option<u32>,
     #[serde(default)]
     pub crc: bool,
+    /// Virtual neutral (`COMMON`) ADC pin for `sensorless_bemf` (e.g. `PA0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub common_pin: Option<PinSpec>,
+    /// Three phase BEMF divider ADC pins (`PH_A, PH_B, PH_C`) for `sensorless_bemf`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phase_pins: Vec<PinSpec>,
+    /// Resistor divider gain `(R_top + R_bot) / R_bot` for BEMF ADC scaling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bemf_divider_gain: Option<f32>,
+    /// Low-speed sine startup mode (`"voltage"` for `V/f` or `"current"` for `I/f`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sine_start_mode: Option<String>,
+    /// Open-loop `V/f` startup voltage amplitude (Volts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_voltage_vf: Option<f32>,
+    /// Current-limited `I/f` startup target q-axis current (Amps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_current_if: Option<f32>,
+    /// Electrical angular velocity threshold (rad/s) to hand over to BEMF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changeover_elec_velocity: Option<f32>,
+    /// Electrical angular velocity hysteresis re-entry threshold (rad/s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reentry_elec_velocity: Option<f32>,
+    /// BEMF commutation timing advance in electrical degrees (`0.0..=29.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_advance_deg: Option<f32>,
+    /// Demagnetization blanking fraction (`0.0..=0.8`) of commutation interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blanking_fraction: Option<f32>,
+    /// Consecutive-sample digital filter count for zero-crossing confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_samples: Option<u8>,
+    /// BEMF zero-crossing timeout per sector in microseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bemf_timeout_us: Option<u32>,
 }
 
 impl SensorInstanceConfig {
@@ -1520,7 +1556,18 @@ fn validate_sensor_transport(
     let ty = SensorType::from_str_name(type_name)
         .ok_or_else(|| format!("[sensor.{slot_name}]: unknown sensor type '{type_name}'"))?;
     let transport = ty.transport();
-    if transport.is_pin_only() {
+    if matches!(transport, barefoc_registers::SensorTransport::SensorlessBemf) {
+        if s.bus.is_some() {
+            return Err(format!(
+                "[sensor.{slot_name}]: '{type_name}' is ADC-based and must not specify 'bus'"
+            ));
+        }
+        if !s.phase_pins.is_empty() && s.phase_pins.len() != 3 {
+            return Err(format!(
+                "[sensor.{slot_name}]: 'phase_pins' must list exactly 3 pins (PH_A, PH_B, PH_C)"
+            ));
+        }
+    } else if transport.is_pin_only() {
         if s.bus.is_some() {
             return Err(format!(
                 "[sensor.{slot_name}]: '{type_name}' is pin-based and must not specify 'bus'"
@@ -1696,7 +1743,7 @@ pub fn validate_sensors(
     Ok(())
 }
 
-    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
     pub struct BundledAssets {
         pub bootloader_bin: Option<String>,
         pub firmware_bin: Option<String>,

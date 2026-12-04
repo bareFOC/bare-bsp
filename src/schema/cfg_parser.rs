@@ -51,6 +51,7 @@ fn is_cfg_list_key(key: &str) -> bool {
             | "supported"
             | "addresses"
             | "pins"
+            | "phase_pins"
             | "sensor_map"
             | "motors"
             | "sensors"

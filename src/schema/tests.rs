@@ -1018,3 +1018,58 @@ motor: 0
         let err_volt = parse_barefoc_cfg(&bad_volt_cfg).unwrap_err();
         assert!(err_volt.contains("calib_max_voltage"), "got: {err_volt}");
     }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn parse_sensorless_bemf_and_synthesize_bareboot() {
+        let cfg_str = r#"
+[board]
+name: miniata-stm32h5
+mcu: stm32h503kbu6
+warning_led: PC14
+comm_led: PB8
+
+[communication host_bus]
+protocol: uart
+bootloader: true
+tx_pin: PB6
+rx_pin: PB7
+bitrate: 250000
+
+[safety]
+max_voltage: 12.6
+
+[motor_driver]
+type: drv8311
+pwm_pin: PB5, PA9, PA8
+en_pin: PB1, PB0, PA7
+sleep_pin: PB15
+fault_pin: ^!PB12
+
+[sensor motor]
+type: sensorless_bemf
+common_pin: PA0
+phase_pins: PA1, PA2, PA3
+bemf_divider_gain: 11.0
+sine_start_mode: current
+start_voltage_vf: 1.4
+start_current_if: 1.0
+changeover_elec_velocity: 250.0
+reentry_elec_velocity: 180.0
+timing_advance_deg: 5.0
+blanking_fraction: 0.25
+filter_samples: 3
+bemf_timeout_us: 25000
+"#;
+        let parsed = parse_barefoc_cfg(cfg_str).expect("sensorless_bemf cfg should parse");
+        let motor_sensor = parsed.sensor.get("motor").expect("motor sensor slot");
+        assert_eq!(motor_sensor.active_type(), "sensorless_bemf");
+        assert_eq!(motor_sensor.phase_pins.len(), 3);
+        assert_eq!(motor_sensor.sine_start_mode.as_deref(), Some("current"));
+        assert!((motor_sensor.bemf_divider_gain.unwrap() - 11.0).abs() < 1e-6);
+
+        let boot_cfg = parsed.to_bareboot_cfg_config();
+        assert_eq!(boot_cfg.board.mcu, "stm32h503kbu6");
+        assert!(boot_cfg.communication.contains_key("host_bus"));
+        assert!(!boot_cfg.board.initial_pins.is_empty());
+    }
