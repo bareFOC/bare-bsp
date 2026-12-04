@@ -1459,6 +1459,36 @@ pub struct SensorInstanceConfig {
     /// BEMF zero-crossing timeout per sector in microseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bemf_timeout_us: Option<u32>,
+    /// Effective resistance $R_{eff} = R_s + R_{DS(on)}$ in Ohms for Option B observers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r_eff: Option<f32>,
+    /// Static dead-time voltage drop $V_{dead}$ in Volts for Option B observers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v_dead: Option<f32>,
+    /// Direct-axis inductance $L_d$ in Henries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l_d: Option<f32>,
+    /// Quadrature-axis inductance $L_q$ in Henries (used for Active Flux).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l_q: Option<f32>,
+    /// Permanent-magnet flux linkage $\lambda_m$ in Webers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambda_m: Option<f32>,
+    /// Option B2 HFI carrier voltage $V_{hf}$ in Volts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hfi_v: Option<f32>,
+    /// Option B2 HFI injection angle in degrees (`0.0` = d-axis, `45.0` = `HFI_45`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hfi_angle_deg: Option<f32>,
+    /// Option B2 Flux-Intensifying (`FI`) $d$-axis bias current in Amps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fi_id_bias: Option<f32>,
+    /// PWM carrier frequency in Hz for `V0`-synced HFI (e.g. `32000`–`40000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pwm_freq_hz: Option<u32>,
+    /// Maximum modulation index (`0.5..=0.98`) during HFI to preserve `V0` CSA window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_mod_index: Option<f32>,
 }
 
 impl SensorInstanceConfig {
@@ -1556,7 +1586,20 @@ fn validate_sensor_transport(
     let ty = SensorType::from_str_name(type_name)
         .ok_or_else(|| format!("[sensor.{slot_name}]: unknown sensor type '{type_name}'"))?;
     let transport = ty.transport();
-    if matches!(transport, barefoc_registers::SensorTransport::SensorlessBemf) {
+    if matches!(transport, barefoc_registers::SensorTransport::SensorlessFoc) {
+        if s.bus.is_some() {
+            return Err(format!(
+                "[sensor.{slot_name}]: '{type_name}' is CSA/ADC-based and must not specify 'bus'"
+            ));
+        }
+        if let Some(m) = s.max_mod_index {
+            if !(0.5..=0.98).contains(&m) {
+                return Err(format!(
+                    "[sensor.{slot_name}]: 'max_mod_index' ({m}) must be in 0.5..=0.98"
+                ));
+            }
+        }
+    } else if matches!(transport, barefoc_registers::SensorTransport::SensorlessBemf) {
         if s.bus.is_some() {
             return Err(format!(
                 "[sensor.{slot_name}]: '{type_name}' is ADC-based and must not specify 'bus'"

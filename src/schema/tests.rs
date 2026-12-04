@@ -1073,3 +1073,56 @@ bemf_timeout_us: 25000
         assert!(boot_cfg.communication.contains_key("host_bus"));
         assert!(!boot_cfg.board.initial_pins.is_empty());
     }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn parse_sensorless_ortega_and_hfi_configs() {
+        let cfg_str = r#"
+[board]
+name: microspora-stm32g4
+mcu: stm32g431cbu6
+vbus_adc_pin: PB11
+vbus_divider_scale: 11.0
+
+[communication host_bus]
+protocol: can
+tx_pin: PB9
+rx_pin: PB8
+bitrate: 1000000
+
+[safety]
+max_voltage: 24.0
+max_current: 8.0
+
+[motor_driver]
+type: drv8316
+high_pwm_pin: PA10, PA9, PA8
+low_pwm_pin: PB15, PB14, PB13
+cs_pin: !PC4
+
+[sensor motor]
+type: sensorless_hfi
+r_eff: 0.25
+v_dead: 0.10
+l_d: 0.000118
+l_q: 0.000122
+lambda_m: 0.012
+hfi_v: 1.5
+hfi_angle_deg: 45.0
+fi_id_bias: 0.5
+pwm_freq_hz: 32000
+max_mod_index: 0.90
+"#;
+        let parsed = parse_barefoc_cfg(cfg_str).expect("sensorless_hfi cfg should parse");
+        let s = parsed.sensor.get("motor").expect("motor sensor");
+        assert_eq!(s.active_type(), "sensorless_hfi");
+        assert_eq!(s.pwm_freq_hz, Some(32_000));
+        assert!((s.hfi_angle_deg.unwrap() - 45.0).abs() < 1e-6);
+
+        let ortega_cfg = cfg_str.replace("type: sensorless_hfi", "type: sensorless_ortega");
+        let parsed_ortega = parse_barefoc_cfg(&ortega_cfg).expect("sensorless_ortega should parse");
+        assert_eq!(
+            parsed_ortega.sensor.get("motor").unwrap().active_type(),
+            "sensorless_ortega"
+        );
+    }
