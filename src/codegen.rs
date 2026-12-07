@@ -408,6 +408,18 @@ pub fn generate_bsp_rust_code(board: &BarefocBoardConfig) -> String {
     code.push_str("    pub shunt_ohms: Option<f32>,\n");
     code.push_str("    pub ripropi_ohms: Option<f32>,\n");
     code.push_str("    pub shared_sleep_idx: Option<usize>,\n");
+    // Data-driven driver-preset metadata (runtime-motor-type-and-driver-presets):
+    // hardware-only presets share the GenericHalfBridgeStage firmware; the
+    // mask/count/lock fields seed ControlTable::configure_driver_slot.
+    code.push_str("    pub firmware_impl: &'static str,\n");
+    code.push_str("    pub half_bridge_count: u8,\n");
+    code.push_str("    pub capable_motor_mask: u16,\n");
+    code.push_str("    pub runtime_configurable: bool,\n");
+    code.push_str("    pub pwm_mode: &'static str,\n");
+    code.push_str("    pub max_voltage_v: f32,\n");
+    code.push_str("    pub max_current_a: f32,\n");
+    code.push_str("    pub wake_delay_ms: u32,\n");
+    code.push_str("    pub has_per_phase_shunts: bool,\n");
     code.push_str("}\n\n");
     code.push_str("pub const DRIVER_SLOT_METAS: &[DriverSlotMeta] = &[\n");
     let mut ch_cursor = 0usize;
@@ -419,8 +431,33 @@ pub fn generate_bsp_rust_code(board: &BarefocBoardConfig) -> String {
             Some(i) => format!("Some({i})"),
             None => "None".to_string(),
         };
+        // Preset metadata: named preset if present, else topology/pin
+        // fallback so unlisted existing driver types keep working.
+        let preset = md.preset();
+        let hb_count = preset.map(|p| p.half_bridge_count).unwrap_or_else(|| {
+            crate::driver_presets::fallback_half_bridge_count(
+                &md.topology,
+                md.pwm_pin.len(),
+                md.high_pwm_pin.len(),
+            )
+        });
+        let capable_mask = preset
+            .map(|p| p.capable_motor_mask)
+            .unwrap_or_else(|| crate::driver_presets::fallback_capable_motor_mask(&md.topology));
+        let runtime_cfg = preset.map(|p| p.runtime_configurable).unwrap_or(true);
+        let firmware_impl = preset
+            .map(|p| p.firmware_impl.as_str())
+            .unwrap_or("generic_half_bridge_stage");
+        let pwm_mode = preset.map(|p| p.pwm_mode).unwrap_or(match md.topology.to_ascii_lowercase().as_str() {
+            "stepper" => "step_dir",
+            "half_bridge" => "3pwm",
+            _ => "hbridge",
+        });
+        let (max_v, max_a, wake_ms, per_phase) = preset
+            .map(|p| (p.max_voltage_v, p.max_current_a, p.wake_delay_ms, p.has_per_phase_shunts))
+            .unwrap_or((24.0, 5.0, 0, false));
         code.push_str(&format!(
-            "    DriverSlotMeta {{ name: \"{}\", driver_type: \"{}\", topology: \"{}\", channel_start: {}, channel_count: {}, pwm_frequency_hz: {}, current_sense: \"{}\", csa_gain: {}, shunt_ohms: {}, ripropi_ohms: {}, shared_sleep_idx: {} }},\n",
+            "    DriverSlotMeta {{ name: \"{}\", driver_type: \"{}\", topology: \"{}\", channel_start: {}, channel_count: {}, pwm_frequency_hz: {}, current_sense: \"{}\", csa_gain: {}, shunt_ohms: {}, ripropi_ohms: {}, shared_sleep_idx: {}, firmware_impl: \"{}\", half_bridge_count: {}, capable_motor_mask: {}, runtime_configurable: {}, pwm_mode: \"{}\", max_voltage_v: {}, max_current_a: {}, wake_delay_ms: {}, has_per_phase_shunts: {} }},\n",
             name.escape_default(),
             md.driver_type.escape_default(),
             md.topology.escape_default(),
@@ -432,6 +469,15 @@ pub fn generate_bsp_rust_code(board: &BarefocBoardConfig) -> String {
             option_f32(md.shunt_ohms),
             option_f32(md.ripropi_ohms),
             shared_sleep_str,
+            firmware_impl,
+            hb_count,
+            capable_mask,
+            runtime_cfg,
+            pwm_mode,
+            format!("{max_v:.6}f32"),
+            format!("{max_a:.6}f32"),
+            wake_ms,
+            per_phase,
         ));
         ch_cursor += count;
     }

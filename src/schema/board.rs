@@ -1510,15 +1510,26 @@ impl MotorDriverConfig {
         }
     }
 
+    /// Data-driven driver preset for this block's `driver_type`, if one
+    /// exists (hardware-only presets share the generic half-bridge stage;
+    /// see `crate::driver_presets`). `None` for unlisted types — codegen
+    /// falls back to topology-derived metadata.
+    pub fn preset(&self) -> Option<&'static crate::driver_presets::DriverPreset> {
+        crate::driver_presets::lookup_driver_preset(&self.driver_type)
+    }
+
     /// Infers `topology` from `driver_type` when omitted.
     pub fn infer_defaults(&mut self) {
         if self.topology.trim().is_empty() {
             self.topology = match self.driver_type.to_ascii_lowercase().as_str() {
-                "drv8411a" | "generic_1pwm" | "generic_2pwm" => "h_bridge".to_string(),
-                "drv8311" | "drv8316" | "generic_3pwm" | "generic_6pwm" => {
-                    "half_bridge".to_string()
+                "drv8411a" | "generic_1pwm" | "generic_2pwm" | "generic_hbridge" => {
+                    "h_bridge".to_string()
                 }
-                "stepper_2pwm" | "stepper_4pwm" => "stepper".to_string(),
+                "drv8311" | "drv8316" | "drv8311h" | "drv8316h" | "drv8311s" | "drv8316c"
+                | "generic_3pwm" | "generic_6pwm" => "half_bridge".to_string(),
+                "stepper_2pwm" | "stepper_4pwm" | "tmc2209" | "drv8825" => {
+                    "stepper".to_string()
+                }
                 _ => {
                     let count = self.high_pwm_pin.len().max(self.pwm_pin.len());
                     if count == 3 {

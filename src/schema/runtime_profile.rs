@@ -167,6 +167,22 @@ impl Default for RuntimeCalibrationCfg {
     }
 }
 
+/// Per-slot runtime motor configuration (`[motor m0..m3]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeMotorSlotCfg {
+    /// Runtime motor type (`none`, `bldc`, `dc`, `stepper`), persisted to
+    /// the control-table `Motor{i}Type` register on apply.
+    pub motor_type: String,
+}
+
+impl Default for RuntimeMotorSlotCfg {
+    fn default() -> Self {
+        Self {
+            motor_type: "none".to_string(),
+        }
+    }
+}
+
 /// Complete host-side runtime INI profile (`{board_name}-{profile_name}.cfg`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct RuntimeProfileCfg {
@@ -175,6 +191,7 @@ pub struct RuntimeProfileCfg {
     pub sensors: [RuntimeSensorSlotCfg; 4],
     pub kinematics: [RuntimeKinematicsSlotCfg; 4],
     pub calibration: RuntimeCalibrationCfg,
+    pub motors: [RuntimeMotorSlotCfg; 4],
 }
 
 /// Error returned when a runtime INI profile does not match the target board.
@@ -430,6 +447,17 @@ pub fn parse_runtime_cfg(cfg_str: &str) -> Result<RuntimeProfileCfg, String> {
         }
     }
 
+    if let Some(motor_map) = obj.get("motor").and_then(|v| v.as_object()) {
+        for slot in 0..4 {
+            let slot_name = format!("m{slot}");
+            if let Some(m) = motor_map.get(&slot_name).and_then(|v| v.as_object()) {
+                if let Some(v) = json_str(m, "motor_type") {
+                    profile.motors[slot].motor_type = v;
+                }
+            }
+        }
+    }
+
     if let Some(kin_map) = obj.get("kinematics").and_then(|v| v.as_object()) {
         for slot in 0..4 {
             let slot_name = format!("j{slot}");
@@ -585,6 +613,11 @@ pub fn serialize_runtime_cfg(profile: &RuntimeProfileCfg) -> String {
         out.push_str(&format!("offset_2: {}\n\n", s.offset_2));
     }
 
+    for (slot, m) in profile.motors.iter().enumerate() {
+        out.push_str(&format!("[motor m{slot}]\n"));
+        out.push_str(&format!("motor_type: {}\n\n", m.motor_type));
+    }
+
     for (slot, k) in profile.kinematics.iter().enumerate() {
         out.push_str(&format!("[kinematics j{slot}]\n"));
         out.push_str(&format!("type: {}\n", k.joint_type));
@@ -676,6 +709,9 @@ mod tests {
         cfg.calibration.coupling_mask = 0x01;
         cfg.calibration.zero_electric_angle = [1.25, 2.5, 0.0, 0.75];
         cfg.calibration.sensor_direction = [1, 255, 1, 0];
+        cfg.motors[0].motor_type = "dc".to_string();
+        cfg.motors[1].motor_type = "bldc".to_string();
+        cfg.motors[2].motor_type = "stepper".to_string();
 
         let serialized = serialize_runtime_cfg(&cfg);
         let parsed = parse_runtime_cfg(&serialized).expect("round-trip parse must succeed");
