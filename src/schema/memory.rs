@@ -86,11 +86,16 @@ impl MemoryLayout {
             };
             let bl_origin = overrides.bootloader_origin.unwrap_or(flash_origin);
             let bl_size = overrides.bootloader_size.unwrap_or(default_bl_size);
-            let app_orig = overrides.app_origin.unwrap_or(bl_origin + bl_size);
+            // Universal layout [bootloader][commit][app][reserve]: the commit
+            // journal sits between bootloader and app. On RP2 it lives inside
+            // the 32 KiB bootloader area, so no extra offset applies there.
+            let commit_after = if mcu_lower.starts_with("rp2") { 0 } else { base_page_size };
+            let commit_sub = if mcu_lower.starts_with("rp2") { default_commit_reserve } else { base_page_size };
+            let app_orig = overrides.app_origin.unwrap_or(bl_origin + bl_size + commit_after);
             let app_sz = overrides.app_size.unwrap_or_else(|| {
                 flash_size
                     .saturating_sub(bl_size)
-                    .saturating_sub(default_commit_reserve)
+                    .saturating_sub(commit_sub)
                     .saturating_sub(nvm_size.unwrap_or(0))
             });
             (Some(bl_origin), Some(bl_size), app_orig, app_sz)

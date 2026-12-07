@@ -2146,7 +2146,7 @@ mod tests {
     fn test_memory_x_generation() {
         let board = parse_barefoc_cfg(MINIATA_EXAMPLE_CFG).unwrap();
         let memory_x = generate_memory_x(&board);
-        assert!(memory_x.contains("FLASH : ORIGIN = 0x08004000, LENGTH = 88K"));
+        assert!(memory_x.contains("FLASH : ORIGIN = 0x08006000, LENGTH = 88K"));
         assert!(memory_x.contains("RAM   : ORIGIN = 0x20000000, LENGTH = 32K"));
     }
 
@@ -2261,7 +2261,7 @@ type: virtual
 "#;
         let board = parse_barefoc_cfg(cfg).unwrap();
         let mem = generate_memory_x(&board);
-        assert!(mem.contains("FLASH : ORIGIN = 0x08004000"));
+        assert!(mem.contains("FLASH : ORIGIN = 0x08006000"));
         assert!(mem.contains("RAM   : ORIGIN = 0x20000000, LENGTH = 16K"));
 
         let code = generate_bsp_rust_code(&board);

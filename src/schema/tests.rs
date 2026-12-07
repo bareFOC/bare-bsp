@@ -89,7 +89,7 @@ firmware_bin: firmware_miniata.bin
         assert_eq!(config.board.mcu, "stm32h503kbu6");
         assert_eq!(config.board.family, "stm32h5");
         assert_eq!(config.board.system_clock_hz, 250_000_000);
-        assert_eq!(config.memory.app_origin, 0x08004000);
+        assert_eq!(config.memory.app_origin, 0x08006000);
         assert!(config.bootloader.enabled);
         let (host_name, host) = config.primary_host_port().unwrap();
         assert_eq!(host_name, "uart1");
@@ -571,7 +571,7 @@ type: tmag5273
             cfg.board.comm_led.as_ref().map(|p| p.to_klipper_string()),
             Some("!PA0".to_string())
         );
-        assert_eq!(cfg.memory.app_origin, 0x0800_4000);
+        assert_eq!(cfg.memory.app_origin, 0x0800_6000);
         let gd = cfg.motor_driver.values().next().unwrap();
         assert_eq!(gd.topology, "h_bridge");
         assert_eq!(cfg.safety.max_current_a, 5.0);

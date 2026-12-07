@@ -57,7 +57,7 @@ mod tests {
         assert_eq!(boot_cfg.board.mcu, "stm32h503kbu6");
         assert_eq!(boot_cfg.memory.flash_size, Some(131072));
         assert_eq!(boot_cfg.memory.ram_size, Some(32768));
-        assert_eq!(boot_cfg.memory.app_origin, Some(0x08004000));
+        assert_eq!(boot_cfg.memory.app_origin, Some(0x08006000));
         assert_eq!(boot_cfg.communication["host_bus"].bitrate, Some(250000));
         assert!(boot_cfg
             .board
