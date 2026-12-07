@@ -13,9 +13,11 @@ pub fn generate_memory_x_from_layout(
     let flash_origin = memory.app_origin;
     let flash_len_kb = memory.app_size / 1024;
     let ram_origin = memory.ram_origin;
-    let is_bareboot_mailbox = bootloader.enabled
-        && (bootloader.mailbox_address == Some(0x2000_7FE0)
-            || bootloader.mailbox_address == Some(0x2003_FFE0));
+    // Universal partition contract: with a bootloader present, the top
+    // 48 bytes of RAM are reserved for the boot-loop guard (RAM_END-48)
+    // and the soft-reset mailbox (RAM_END-32), so the application stack
+    // top is RAM_END-48 regardless of the mailbox address spelling.
+    let is_bareboot_mailbox = bootloader.enabled;
 
     let (ram_len_line, stack_start_line) = if is_bareboot_mailbox {
         let reserved_ram = memory.ram_size.saturating_sub(48);
@@ -177,18 +179,43 @@ pub fn generate_bsp_rust_code(board: &BarefocBoardConfig) -> String {
         board.board.warning_shares_power_led()
     ));
 
-    // Memory Layout
-    code.push_str(&format!("pub const FLASH_ORIGIN: u32 = 0x{:08X};\n", board.memory.flash_origin));
-    code.push_str(&format!("pub const FLASH_SIZE: u32 = {};\n", board.memory.flash_size));
-    code.push_str(&format!("pub const RAM_ORIGIN: u32 = 0x{:08X};\n", board.memory.ram_origin));
-    code.push_str(&format!("pub const RAM_SIZE: u32 = {};\n", board.memory.ram_size));
-    code.push_str(&format!("pub const APP_ORIGIN: u32 = 0x{:08X};\n", board.memory.app_origin));
-    code.push_str(&format!("pub const APP_SIZE: u32 = {};\n", board.memory.app_size));
-    if let Some(nvm) = board.memory.nvm_origin {
-        code.push_str(&format!("pub const NVM_SECTOR_ORIGIN: u32 = 0x{:08X};\n", nvm));
-        code.push_str(&format!("pub const NVM_SECTOR_SIZE: u32 = {};\n", board.memory.nvm_size.unwrap_or(8192)));
-    }
-    code.push_str(&format!("pub const FLASH_PAGE_SIZE: u32 = {};\n", board.memory.page_size.unwrap_or(2048)));
+    // Memory Layout (universal BareBoot partition contract:
+    // [bootloader][commit journal][application][NVM reserve]; guard at
+    // RAM_END-48, mailbox at RAM_END-32). APP_LENGTH/NVM_LENGTH/
+    // BOOTLOADER_ORIGIN are the canonical names; APP_SIZE/NVM_SECTOR_*
+    // are kept as aliases for existing consumers.
+    let mem = &board.memory;
+    let commit_origin = mem.commit_origin().unwrap_or(mem.app_origin);
+    let commit_length = if mem.bootloader_size.is_some() {
+        mem.page_size.unwrap_or(0)
+    } else {
+        0
+    };
+    let nvm_origin = mem.nvm_origin.unwrap_or(mem.flash_end());
+    let nvm_length = mem.nvm_size.unwrap_or(0);
+    code.push_str(&format!("pub const FLASH_ORIGIN: u32 = 0x{:08X};\n", mem.flash_origin));
+    code.push_str(&format!("pub const FLASH_SIZE: u32 = {};\n", mem.flash_size));
+    code.push_str(&format!("pub const FLASH_LENGTH: u32 = {};\n", mem.flash_size));
+    code.push_str(&format!("pub const RAM_ORIGIN: u32 = 0x{:08X};\n", mem.ram_origin));
+    code.push_str(&format!("pub const RAM_SIZE: u32 = {};\n", mem.ram_size));
+    code.push_str(&format!("pub const RAM_LENGTH: u32 = {};\n", mem.ram_size));
+    code.push_str(&format!("pub const RAM_END: u32 = 0x{:08X};\n", mem.ram_end()));
+    code.push_str(&format!("pub const BOOTLOADER_ORIGIN: u32 = 0x{:08X};\n", mem.bootloader_origin.unwrap_or(mem.flash_origin)));
+    code.push_str(&format!("pub const BOOTLOADER_SIZE: u32 = {};\n", mem.bootloader_size.unwrap_or(0)));
+    code.push_str(&format!("pub const BOOTLOADER_LENGTH: u32 = {};\n", mem.bootloader_size.unwrap_or(0)));
+    code.push_str(&format!("pub const COMMIT_ORIGIN: u32 = 0x{:08X};\n", commit_origin));
+    code.push_str(&format!("pub const COMMIT_LENGTH: u32 = {};\n", commit_length));
+    code.push_str(&format!("pub const APP_ORIGIN: u32 = 0x{:08X};\n", mem.app_origin));
+    code.push_str(&format!("pub const APP_LENGTH: u32 = {};\n", mem.app_size));
+    code.push_str(&format!("pub const APP_SIZE: u32 = {};\n", mem.app_size));
+    code.push_str(&format!("pub const APP_END: u32 = 0x{:08X};\n", mem.app_origin + mem.app_size));
+    code.push_str(&format!("pub const NVM_ORIGIN: u32 = 0x{:08X};\n", nvm_origin));
+    code.push_str(&format!("pub const NVM_LENGTH: u32 = {};\n", nvm_length));
+    code.push_str(&format!("pub const NVM_SECTOR_ORIGIN: u32 = 0x{:08X};\n", nvm_origin));
+    code.push_str(&format!("pub const NVM_SECTOR_SIZE: u32 = {};\n", if nvm_length == 0 { 8192 } else { nvm_length }));
+    code.push_str(&format!("pub const FLASH_PAGE_SIZE: u32 = {};\n", mem.page_size.unwrap_or(2048)));
+    code.push_str(&format!("pub const GUARD_ADDR: u32 = 0x{:08X};\n", mem.guard_addr()));
+    code.push_str(&format!("pub const MAILBOX_ADDR: u32 = 0x{:08X};\n", mem.mailbox_addr()));
 
     // Bootloader
     code.push_str(&format!("pub const BOOTLOADER_ENABLED: bool = {};\n", board.bootloader.enabled));
@@ -2329,7 +2356,31 @@ mod tests {
         let board = parse_barefoc_cfg(MINIATA_EXAMPLE_CFG).unwrap();
         let memory_x = generate_memory_x(&board);
         assert!(memory_x.contains("FLASH : ORIGIN = 0x08006000, LENGTH = 88K"));
-        assert!(memory_x.contains("RAM   : ORIGIN = 0x20000000, LENGTH = 32K"));
+        // Bootloader enabled: top 48 B reserved for guard+mailbox
+        // (RAM_END-48 stack top), per the universal partition contract.
+        assert!(memory_x.contains("RAM   : ORIGIN = 0x20000000, LENGTH = 32720"));
+        assert!(memory_x.contains("_stack_start = 0x20007FD0;"));
+    }
+
+    #[test]
+    fn test_partition_consts_match_universal_contract() {
+        // STM32H503 golden layout (bareboot-partition): bootloader 16 KiB,
+        // commit journal at 0x0800_4000, app 0x0800_6000 + 90_112 B, NVM
+        // reserve at 0x0801_C000, guard/mailbox at RAM_END-48/-32.
+        let board = parse_barefoc_cfg(MINIATA_EXAMPLE_CFG).unwrap();
+        let code = generate_bsp_rust_code(&board);
+        assert!(code.contains("pub const BOOTLOADER_ORIGIN: u32 = 0x08000000;"));
+        assert!(code.contains("pub const BOOTLOADER_SIZE: u32 = 16384;"));
+        assert!(code.contains("pub const COMMIT_ORIGIN: u32 = 0x08004000;"));
+        assert!(code.contains("pub const COMMIT_LENGTH: u32 = 8192;"));
+        assert!(code.contains("pub const APP_ORIGIN: u32 = 0x08006000;"));
+        assert!(code.contains("pub const APP_LENGTH: u32 = 90112;"));
+        assert!(code.contains("pub const APP_END: u32 = 0x0801C000;"));
+        assert!(code.contains("pub const NVM_ORIGIN: u32 = 0x0801C000;"));
+        assert!(code.contains("pub const NVM_LENGTH: u32 = 16384;"));
+        assert!(code.contains("pub const GUARD_ADDR: u32 = 0x20007FD0;"));
+        assert!(code.contains("pub const MAILBOX_ADDR: u32 = 0x20007FE0;"));
+        assert!(code.contains("pub const RAM_END: u32 = 0x20008000;"));
     }
 
     #[test]
@@ -2402,7 +2453,8 @@ type: virtual
         let board = parse_barefoc_cfg(cfg).unwrap();
         let mem = generate_memory_x(&board);
         assert!(mem.contains("FLASH : ORIGIN = 0x10008000"));
-        assert!(mem.contains("RAM   : ORIGIN = 0x20000000, LENGTH = 520K"));
+        // Bootloader enabled: RAM shrinks by the 48 B guard+mailbox reserve.
+        assert!(mem.contains("RAM   : ORIGIN = 0x20000000, LENGTH = 532432"));
 
         let code = generate_bsp_rust_code(&board);
         assert!(code.contains("pub const MCU_FAMILY: &str = \"rp2350\";"));
@@ -2444,7 +2496,8 @@ type: virtual
         let board = parse_barefoc_cfg(cfg).unwrap();
         let mem = generate_memory_x(&board);
         assert!(mem.contains("FLASH : ORIGIN = 0x08005000"));
-        assert!(mem.contains("RAM   : ORIGIN = 0x20000000, LENGTH = 16K"));
+        // Bootloader enabled: RAM shrinks by the 48 B guard+mailbox reserve.
+        assert!(mem.contains("RAM   : ORIGIN = 0x20000000, LENGTH = 16336"));
 
         let code = generate_bsp_rust_code(&board);
         assert!(code.contains("pub const MCU_FAMILY: &str = \"py32f0\";"));

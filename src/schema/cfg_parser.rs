@@ -506,6 +506,7 @@ pub fn parse_barefoc_cfg(cfg_str: &str) -> Result<BarefocBoardConfig, String> {
 
     let mut bootloader = raw.bootloader.resolve(&raw.board, &raw.communication);
     let memory = MemoryLayout::derive(&raw.board, &bootloader, &raw.memory);
+    memory.validate()?;
     if bootloader.enabled && bootloader.mailbox_address.is_none() {
         bootloader.mailbox_address = Some(memory.ram_origin + memory.ram_size - 8);
     }
@@ -662,6 +663,7 @@ pub fn parse_bareboot_cfg(cfg_str: &str) -> Result<BarebootCfgConfig, String> {
     solve_communication_peripherals(&raw.board.mcu, &mut raw.communication)?;
     let mut bootloader = raw.bootloader.resolve(&raw.board, &raw.communication);
     let derived_mem = MemoryLayout::derive(&raw.board, &bootloader, &raw.memory);
+    derived_mem.validate()?;
     if bootloader.enabled && bootloader.mailbox_address.is_none() {
         bootloader.mailbox_address = Some(derived_mem.ram_origin + derived_mem.ram_size - 8);
     }
