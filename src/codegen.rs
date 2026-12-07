@@ -13,7 +13,9 @@ pub fn generate_memory_x_from_layout(
     let flash_origin = memory.app_origin;
     let flash_len_kb = memory.app_size / 1024;
     let ram_origin = memory.ram_origin;
-    let is_bareboot_mailbox = bootloader.enabled && bootloader.mailbox_address == Some(0x2000_7FE0);
+    let is_bareboot_mailbox = bootloader.enabled
+        && (bootloader.mailbox_address == Some(0x2000_7FE0)
+            || bootloader.mailbox_address == Some(0x2003_FFE0));
 
     let (ram_len_line, stack_start_line) = if is_bareboot_mailbox {
         let reserved_ram = memory.ram_size.saturating_sub(48);
@@ -537,6 +539,8 @@ pub fn generate_bsp_rust_code(board: &BarefocBoardConfig) -> String {
         emit_embassy_rp_bindings(&mut code, board);
     } else if fam_lower.starts_with("py32") {
         emit_py32_bindings(&mut code, board);
+    } else if fam_lower.starts_with("nrf52") {
+        emit_embassy_nrf_bindings(&mut code, board);
     }
 
     // Factory Default 512-Byte Control Table
@@ -726,6 +730,184 @@ fn emit_embassy_rp_bindings(code: &mut String, board: &BarefocBoardConfig) {
         code.push_str("    }\n\n");
     }
 
+    code.push_str("}\n\n");
+}
+
+/// Embassy peripheral identifier for a Nordic instance name.
+///
+/// User-facing cfg names follow the nRF52840 product specification
+/// (`TWIM0`/`SPIM0`/…); the git embassy-nrf used by bareFOC firmware names
+/// the shared EasyDMA instances `TWISPI0`/`TWISPI1`/`SPI2`/`SPI3`, so map
+/// here at emission time.
+fn nrf_periph_ident(name: &str) -> String {
+    match name.trim().to_ascii_uppercase().as_str() {
+        "TWIM0" | "SPIM0" | "TWIS0" | "SPIS0" => "TWISPI0".to_string(),
+        "TWIM1" | "SPIM1" | "TWIS1" | "SPIS1" => "TWISPI1".to_string(),
+        "SPIM2" | "SPIS2" => "SPI2".to_string(),
+        "SPIM3" | "SPIS3" => "SPI3".to_string(),
+        other => sanitize_ident(other),
+    }
+}
+
+/// Embassy peripheral identifier for a Nordic pin (`P0.13` -> `P0_13`).
+fn nrf_pin_ident(pin: &str) -> String {
+    match crate::schema::parse_nrf_pin(pin) {
+        Some((port, n)) => format!("P{port}_{n:02}"),
+        None => sanitize_ident(pin),
+    }
+}
+
+fn emit_embassy_nrf_bindings(code: &mut String, board: &BarefocBoardConfig) {
+    code.push_str("/// Typed `embassy-nrf` peripheral and pin bindings.\n");
+    code.push_str("pub mod embassy_bsp {\n");
+    code.push_str("    use embassy_nrf::peripherals;\n");
+    code.push_str("    use embassy_nrf::Peri;\n\n");
+    code.push_str(&format!(
+        "    pub const SYSTEM_CLOCK_HZ: u32 = {};\n\n",
+        board.board.system_clock_hz
+    ));
+
+    // Host comm peripherals (non-USB/RTT pin-backed transports).
+    if let Some((_name, host)) = board.primary_host_port() {
+        let proto = host.protocol.to_ascii_lowercase();
+        if proto != "usb" && proto != "rtt" {
+            if let Some(bus) = resolve_comm_peripheral(host).map(|b| nrf_periph_ident(&b)) {
+                if let (Some(tx), Some(rx)) = (host.primary_tx_scl_pin(), host.primary_rx_sda_pin()) {
+                    let tx_i = nrf_pin_ident(&tx.pin);
+                    let rx_i = nrf_pin_ident(&rx.pin);
+                    code.push_str("    pub struct CommPeripherals {\n");
+                    code.push_str(&format!("        pub bus: Peri<'static, peripherals::{bus}>,\n"));
+                    code.push_str(&format!("        pub tx_scl: Peri<'static, peripherals::{tx_i}>,\n"));
+                    code.push_str(&format!("        pub rx_sda: Peri<'static, peripherals::{rx_i}>,\n"));
+                    code.push_str("    }\n\n");
+                    code.push_str("    macro_rules! take_comm_peripherals {\n");
+                    code.push_str("        ($p:expr) => {\n");
+                    code.push_str("            $crate::bsp::embassy_bsp::CommPeripherals {\n");
+                    code.push_str(&format!("                bus: $p.{bus},\n"));
+                    code.push_str(&format!("                tx_scl: $p.{tx_i},\n"));
+                    code.push_str(&format!("                rx_sda: $p.{rx_i},\n"));
+                    code.push_str("            }\n        };\n    }\n");
+                    code.push_str("    pub(crate) use take_comm_peripherals;\n\n");
+                }
+            }
+        }
+    }
+
+    // Sensor bus peripherals (I2C/TWIM master preferred, else SPI/SPIM master).
+    let mut sensor_fields: Vec<(String, String)> = Vec::new();
+    let mut sensor_bus_ident: Option<String> = None;
+    if let Some(sbus) = select_sensor_i2c_bus(board) {
+        if let Some(bus) = resolve_comm_peripheral(sbus).map(|b| nrf_periph_ident(&b)) {
+            if let (Some(scl), Some(sda)) = (sbus.primary_tx_scl_pin(), sbus.primary_rx_sda_pin()) {
+                sensor_bus_ident = Some(bus);
+                sensor_fields.push(("scl".to_string(), nrf_pin_ident(&scl.pin)));
+                sensor_fields.push(("sda".to_string(), nrf_pin_ident(&sda.pin)));
+            }
+        }
+    }
+    if sensor_bus_ident.is_none() {
+        if let Some((_, sport)) = board.communication.iter().find(|(_, p)| {
+            p.protocol.eq_ignore_ascii_case("spi") && p.role.eq_ignore_ascii_case("master")
+        }) {
+            if let Some(bus) = resolve_comm_peripheral(sport).map(|b| nrf_periph_ident(&b)) {
+                if let (Some(sck), Some(miso), Some(mosi)) =
+                    (&sport.sck_pin, &sport.miso_pin, &sport.mosi_pin)
+                {
+                    sensor_bus_ident = Some(bus);
+                    sensor_fields.push(("sck".to_string(), nrf_pin_ident(&sck.pin)));
+                    sensor_fields.push(("miso".to_string(), nrf_pin_ident(&miso.pin)));
+                    sensor_fields.push(("mosi".to_string(), nrf_pin_ident(&mosi.pin)));
+                }
+            }
+        }
+    }
+    if let Some(bus) = sensor_bus_ident {
+        code.push_str("    pub struct SensorBusPeripherals {\n");
+        code.push_str(&format!("        pub bus: Peri<'static, peripherals::{bus}>,\n"));
+        for (field, pin) in &sensor_fields {
+            code.push_str(&format!("        pub {field}: Peri<'static, peripherals::{pin}>,\n"));
+        }
+        code.push_str("    }\n\n");
+        for macro_name in ["take_sensor_peripherals", "take_sensor_bus_peripherals"] {
+            code.push_str(&format!("    macro_rules! {macro_name} {{\n"));
+            code.push_str("        ($p:expr) => {\n");
+            code.push_str("            $crate::bsp::embassy_bsp::SensorBusPeripherals {\n");
+            code.push_str(&format!("                bus: $p.{bus},\n"));
+            for (field, pin) in &sensor_fields {
+                code.push_str(&format!("                {field}: $p.{pin},\n"));
+            }
+            code.push_str("            }\n        };\n    }\n");
+            code.push_str(&format!("    pub(crate) use {macro_name};\n\n"));
+        }
+    }
+
+    // Motor driver peripherals (first slot): EasyDMA PWM0 + output pins.
+    if let Some((_, gd)) = board.motor_driver.iter().next() {
+        code.push_str("    pub struct MotorDriverPeripherals {\n");
+        code.push_str("        pub pwm: Peri<'static, peripherals::PWM0>,\n");
+        for (i, p) in gd.pwm_pin.iter().enumerate() {
+            let pin = nrf_pin_ident(&p.pin);
+            code.push_str(&format!("        pub pwm_{i}: Peri<'static, peripherals::{pin}>,\n"));
+        }
+        for (i, p) in gd.high_pwm_pin.iter().enumerate() {
+            let pin = nrf_pin_ident(&p.pin);
+            code.push_str(&format!("        pub high_pwm_{i}: Peri<'static, peripherals::{pin}>,\n"));
+        }
+        for (i, p) in gd.low_pwm_pin.iter().enumerate() {
+            let pin = nrf_pin_ident(&p.pin);
+            code.push_str(&format!("        pub low_pwm_{i}: Peri<'static, peripherals::{pin}>,\n"));
+        }
+        if let Some(ref slp) = gd.sleep_pin {
+            let pin = nrf_pin_ident(&slp.pin);
+            code.push_str(&format!("        pub sleep: Peri<'static, peripherals::{pin}>,\n"));
+        }
+        if let Some(en) = gd.en_pin.first() {
+            let pin = nrf_pin_ident(&en.pin);
+            code.push_str(&format!("        pub en: Peri<'static, peripherals::{pin}>,\n"));
+        }
+        code.push_str("    }\n\n");
+        code.push_str("    macro_rules! take_motor_peripherals {\n");
+        code.push_str("        ($p:expr) => {\n");
+        code.push_str("            $crate::bsp::embassy_bsp::MotorDriverPeripherals {\n");
+        code.push_str("                pwm: $p.PWM0,\n");
+        for (i, p) in gd.pwm_pin.iter().enumerate() {
+            let pin = nrf_pin_ident(&p.pin);
+            code.push_str(&format!("                pwm_{i}: $p.{pin},\n"));
+        }
+        for (i, p) in gd.high_pwm_pin.iter().enumerate() {
+            let pin = nrf_pin_ident(&p.pin);
+            code.push_str(&format!("                high_pwm_{i}: $p.{pin},\n"));
+        }
+        for (i, p) in gd.low_pwm_pin.iter().enumerate() {
+            let pin = nrf_pin_ident(&p.pin);
+            code.push_str(&format!("                low_pwm_{i}: $p.{pin},\n"));
+        }
+        if let Some(ref slp) = gd.sleep_pin {
+            let pin = nrf_pin_ident(&slp.pin);
+            code.push_str(&format!("                sleep: $p.{pin},\n"));
+        }
+        if let Some(en) = gd.en_pin.first() {
+            let pin = nrf_pin_ident(&en.pin);
+            code.push_str(&format!("                en: $p.{pin},\n"));
+        }
+        code.push_str("            }\n        };\n    }\n");
+        code.push_str("    pub(crate) use take_motor_peripherals;\n\n");
+    }
+
+    // Safe-pin application + motor-channel construction macros (same names as
+    // the STM32 backend). Safe-pin application is a no-op in generated code:
+    // runners call `apply_initial_pins!` only on STM32 paths today, and the
+    // nRF runner applies safe states through `barefoc-nrf` GPIO helpers.
+    code.push_str("    macro_rules! apply_initial_pins {\n");
+    code.push_str("        ($p:expr) => {{ let _ = &$p; }};\n");
+    code.push_str("    }\n");
+    code.push_str("    pub(crate) use apply_initial_pins;\n\n");
+    code.push_str("    macro_rules! build_motor_channels {\n");
+    code.push_str("        ($p:expr, $freq_hz:expr) => {{\n");
+    code.push_str("            $crate::runners::motor_channel::assemble_motor_channels!($p, $freq_hz)\n");
+    code.push_str("        }};\n");
+    code.push_str("    }\n");
+    code.push_str("    pub(crate) use build_motor_channels;\n\n");
     code.push_str("}\n\n");
 }
 
@@ -2261,13 +2443,97 @@ type: virtual
 "#;
         let board = parse_barefoc_cfg(cfg).unwrap();
         let mem = generate_memory_x(&board);
-        assert!(mem.contains("FLASH : ORIGIN = 0x08006000"));
+        assert!(mem.contains("FLASH : ORIGIN = 0x08005000"));
         assert!(mem.contains("RAM   : ORIGIN = 0x20000000, LENGTH = 16K"));
 
         let code = generate_bsp_rust_code(&board);
         assert!(code.contains("pub const MCU_FAMILY: &str = \"py32f0\";"));
         assert!(code.contains("pub const SYSTEM_CLOCK_HZ: u32 = 72000000;"));
         assert!(code.contains("pub mod py32_bsp"));
+    }
+
+    #[test]
+    fn test_nrf52840_memory_x_and_codegen() {
+        let cfg = r#"
+[board]
+name: nrf52840-foc
+mcu: nrf52840
+
+[communication host]
+protocol: usb
+role: target
+bootloader: true
+
+[communication sensor_bus]
+protocol: i2c
+role: master
+scl_pin: P0.27
+sda_pin: P0.26
+bitrate: 400000
+
+[bootloader]
+mailbox_address: 0x2003FFE0
+
+[safety]
+max_voltage: 24.0
+max_current: 4.0
+max_velocity: 2000
+
+[motor_driver]
+type: drv8311
+topology: half_bridge
+pwm_frequency_hz: 25000
+pwm_pin: P0.14, P0.15, P0.16
+sleep_pin: !P0.17
+
+[sensor s0]
+type: tmag5273
+bus: sensor_bus
+motor: 0
+"#;
+        let board = parse_barefoc_cfg(cfg).unwrap();
+        assert_eq!(board.board.family, "nrf52");
+        assert_eq!(board.board.system_clock_hz, 64_000_000);
+        assert_eq!(board.memory.flash_origin, 0x0000_0000);
+        assert_eq!(board.memory.flash_size, 1_048_576);
+        assert_eq!(board.memory.ram_size, 262_144);
+        assert_eq!(board.memory.bootloader_size, Some(32_768));
+        // Universal layout: [bootloader 32K][commit 4K][app][reserve 8K].
+        assert_eq!(board.memory.app_origin, 0x0000_9000);
+        assert_eq!(board.memory.app_size, 1_003_520);
+        assert_eq!(board.memory.nvm_size, Some(8_192));
+        assert_eq!(board.memory.page_size, Some(4_096));
+
+        let mem = generate_memory_x(&board);
+        assert!(mem.contains("FLASH : ORIGIN = 0x00009000"), "got: {mem}");
+        assert!(mem.contains("0x2003FFD0"), "guard-reserved stack top expected: {mem}");
+
+        let code = generate_bsp_rust_code(&board);
+        assert!(code.contains("pub const MCU_FAMILY: &str = \"nrf52\";"));
+        assert!(code.contains("pub mod embassy_bsp"));
+        assert!(code.contains("peripherals::PWM0"));
+        assert!(code.contains("peripherals::P0_14"));
+        assert!(code.contains("peripherals::TWISPI0"));
+        assert!(code.contains("macro_rules! take_motor_peripherals"));
+        assert!(code.contains("macro_rules! take_sensor_peripherals"));
+        // USB host transport has no pin-backed comm peripheral struct.
+        assert!(!code.contains("take_comm_peripherals"));
+    }
+
+    #[test]
+    fn test_nrf_pin_parsing_bounds() {
+        use crate::schema::{is_valid_nrf_pin, parse_nrf_pin};
+        assert_eq!(parse_nrf_pin("P0.00"), Some((0, 0)));
+        assert_eq!(parse_nrf_pin("P0.31"), Some((0, 31)));
+        assert_eq!(parse_nrf_pin("P1.15"), Some((1, 15)));
+        assert_eq!(parse_nrf_pin("!P0.13".trim_start_matches('!')), Some((0, 13)));
+        assert_eq!(parse_nrf_pin("p1_02"), Some((1, 2)));
+        assert!(!is_valid_nrf_pin("P0.32"));
+        assert!(!is_valid_nrf_pin("P1.16"));
+        assert!(!is_valid_nrf_pin("P2.00"));
+        assert!(!is_valid_nrf_pin("PA9"));
+        assert!(!is_valid_nrf_pin("P0.1x"));
+        assert!(!is_valid_nrf_pin("P013"));
     }
 
     #[test]

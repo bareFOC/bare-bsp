@@ -102,6 +102,18 @@ pub fn pin_timer_caps(mcu: &str, pin: &str) -> Vec<TimerCap> {
         return vec![];
     }
 
+    if mcu_l.starts_with("nrf52840") {
+        // EasyDMA PWM: any GPIO can drive any channel via PSEL, so caps are
+        // algorithmic — channel = (global pin index % 4) + 1 on PWM0. There
+        // is no complementary/dead-time hardware (smart gate drivers only).
+        if let Some((port, pin)) = crate::schema::parse_nrf_pin(&p) {
+            let global = port as u32 * 32 + pin as u32;
+            let channel = ((global % 4) + 1) as u8;
+            return vec![tc("PWM0", channel, false)];
+        }
+        return vec![];
+    }
+
     if mcu_l.starts_with("py32f072") || mcu_l.starts_with("py32f403") {
         return match p.as_str() {
             "PA6" => vec![tc("TIM3", 1, false)],
@@ -936,5 +948,22 @@ mod tests {
         ];
         let s6 = solve_half_bridge_6pwm("rp2350", &hi, &lo).unwrap();
         assert_eq!(s6.timer, "PWM");
+    }
+
+    #[test]
+    fn solve_nrf52840_3pwm() {
+        let pwm = vec![
+            PinSpec::parse("P0.14"),
+            PinSpec::parse("P0.15"),
+            PinSpec::parse("P0.16"),
+        ];
+        let s = solve_half_bridge_3pwm("nrf52840", &pwm).unwrap();
+        assert_eq!(s.timer, "PWM0");
+        assert_eq!(s.channels, [3, 4, 1]);
+
+        // Invalid Nordic pin has no caps.
+        assert!(pin_timer_caps("nrf52840", "P2.00").is_empty());
+        assert!(pin_timer_caps("nrf52840", "P0.32").is_empty());
+        assert_eq!(pin_timer_caps("nrf52840", "P1.02").len(), 1);
     }
 }

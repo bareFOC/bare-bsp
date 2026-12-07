@@ -60,6 +60,10 @@ impl MemoryLayout {
                 (0x0800_0000u32, 131_072u32, 0x2000_0000u32, 16_384u32, 4_096u32)
             } else if mcu_lower.starts_with("py32f403") {
                 (0x0800_0000u32, 393_216u32, 0x2000_0000u32, 65_536u32, 4_096u32)
+            } else if mcu_lower.starts_with("nrf52840") {
+                // Nordic nRF52840: 1 MiB flash @ 0x0000_0000, 256 KiB SRAM,
+                // 4 KiB NVMC pages.
+                (0x0000_0000u32, 1_048_576u32, 0x2000_0000u32, 262_144u32, 4_096u32)
             } else {
                 (0x0800_0000u32, 131_072u32, 0x2000_0000u32, 32_768u32, 2_048u32)
             };
@@ -70,7 +74,13 @@ impl MemoryLayout {
         let ram_size = overrides.ram_size.unwrap_or(base_ram_size);
         let page_size = overrides.page_size.or(Some(base_page_size));
 
-        let default_nvm_size = 16_384u32;
+        // nRF52840 reserve is the top two 4 KiB NVMC pages (8 KiB), matching
+        // the bareBoot universal layout reserve for this target.
+        let default_nvm_size = if mcu_lower.starts_with("nrf52840") {
+            8_192u32
+        } else {
+            16_384u32
+        };
         let default_commit_reserve = 8_192u32;
 
         let nvm_size = overrides.nvm_size.or(Some(default_nvm_size));
@@ -79,7 +89,9 @@ impl MemoryLayout {
             .or_else(|| Some(flash_origin + flash_size - nvm_size.unwrap_or(0)));
 
         let (bootloader_origin, bootloader_size, app_origin, app_size) = if bootloader.enabled {
-            let default_bl_size = if mcu_lower.starts_with("rp2") {
+            let default_bl_size = if mcu_lower.starts_with("rp2")
+                || mcu_lower.starts_with("nrf52")
+            {
                 32_768
             } else {
                 16_384

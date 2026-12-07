@@ -37,7 +37,7 @@
 //!
 //! RP has no CAN/FDCAN. Candidate sets are intersected across all provided pins.
 
-use crate::schema::{CommunicationPortConfig, PinSpec};
+use crate::schema::{parse_nrf_pin, CommunicationPortConfig, PinSpec};
 use std::collections::BTreeSet;
 
 // ======================================================================
@@ -74,6 +74,15 @@ fn adc_candidates(mcu: &str, pin: &str) -> Vec<&'static str> {
             }
         }
         return Vec::new();
+    }
+
+    // --- Nordic nRF52840: single SAADC on AIN-capable pins ---
+    if m.starts_with("nrf52840") {
+        return match parse_nrf_pin(&p) {
+            Some((0, 2)) | Some((0, 3)) | Some((0, 4)) | Some((0, 5)) | Some((0, 28))
+            | Some((0, 29)) | Some((0, 30)) | Some((0, 31)) => vec!["SAADC"],
+            _ => Vec::new(),
+        };
     }
 
     // --- PY32F072 / PY32F403 ---
@@ -212,6 +221,27 @@ pub fn comm_af_candidates(mcu: &str, proto: CommProtocol, pin: &str) -> BTreeSet
     // ---- RP2040 / RP2350: algorithmic routing ----
     if m.starts_with("rp2040") || m.starts_with("rp2350") {
         rp_comm_candidates(&p, proto, &mut out);
+        return out;
+    }
+
+    // ---- Nordic nRF52840: EasyDMA PSEL routing (any GPIO to any instance) ----
+    // Deterministic single-instance defaults (TWIM0/UARTE0/SPIM0); boards may
+    // override with an explicit `peripheral:`.
+    if m.starts_with("nrf52840") {
+        if parse_nrf_pin(&p).is_some() {
+            match proto {
+                CommProtocol::I2c => {
+                    out.insert("TWIM0".into());
+                }
+                CommProtocol::Uart => {
+                    out.insert("UARTE0".into());
+                }
+                CommProtocol::Spi => {
+                    out.insert("SPIM0".into());
+                }
+                CommProtocol::I3c | CommProtocol::Can => {}
+            }
+        }
         return out;
     }
 
@@ -518,6 +548,16 @@ pub fn recognized_hardware_peripherals(mcu: &str) -> BTreeSet<String> {
         add_range("SPI", 1, 2);
         add_range("I2C", 1, 2);
         add_range("USART", 1, 4);
+        return out;
+    }
+    if m.starts_with("nrf52840") {
+        add_range("TWIM", 0, 1);
+        add_range("TWIS", 0, 1);
+        add_range("UARTE", 0, 3);
+        add_range("SPIM", 0, 3);
+        add_range("SPIS", 0, 3);
+        add_range("PWM", 0, 3);
+        out.insert("SAADC".to_string());
         return out;
     }
 

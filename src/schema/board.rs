@@ -415,6 +415,8 @@ impl BoardInfo {
                 "py32f0".to_string()
             } else if mcu_lower.starts_with("py32f4") {
                 "py32f4".to_string()
+            } else if mcu_lower.starts_with("nrf52") {
+                "nrf52".to_string()
             } else {
                 "stm32".to_string()
             };
@@ -436,6 +438,8 @@ impl BoardInfo {
                 72_000_000
             } else if mcu_lower.starts_with("py32f403") {
                 144_000_000
+            } else if mcu_lower.starts_with("nrf52840") {
+                64_000_000
             } else {
                 64_000_000
             };

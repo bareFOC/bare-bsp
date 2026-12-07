@@ -61,6 +61,42 @@ impl PinSpec {
     }
 }
 
+/// Parse a Nordic nRF52 pin identifier (`P0.00`..`P0.31`, `P1.00`..`P1.15`).
+///
+/// Accepts `.` or `_` separators and any ASCII case (`P0.13`, `p1_02`).
+/// Returns `(port, pin)` with `port` 0 or 1. Rejects `P0.32+`, `P1.16+`,
+/// `P2.xx`, missing separators, and non-numeric pin fields.
+pub fn parse_nrf_pin(raw: &str) -> Option<(u8, u8)> {
+    let rest = raw.trim();
+    let bytes = rest.as_bytes();
+    if bytes.len() < 4 || !(bytes[0] == b'P' || bytes[0] == b'p') {
+        return None;
+    }
+    let port = match bytes[1] {
+        b'0' => 0u8,
+        b'1' => 1u8,
+        _ => return None,
+    };
+    if bytes[2] != b'.' && bytes[2] != b'_' {
+        return None;
+    }
+    let num = &rest[3..];
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let pin: u8 = num.parse().ok()?;
+    let max = if port == 0 { 31 } else { 15 };
+    if pin > max {
+        return None;
+    }
+    Some((port, pin))
+}
+
+/// True iff `pin` is a valid nRF52840 pin identifier (see [`parse_nrf_pin`]).
+pub fn is_valid_nrf_pin(pin: &str) -> bool {
+    parse_nrf_pin(pin).is_some()
+}
+
 impl fmt::Display for PinSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_klipper_string())
