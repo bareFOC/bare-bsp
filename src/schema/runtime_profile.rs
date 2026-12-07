@@ -122,6 +122,18 @@ pub struct RuntimeKinematicsSlotCfg {
     pub boundary_center: [f32; 2],
     pub boundary_r_max: [f32; 16],
     pub boundary_margin: f32,
+    /// Per-joint outer-controller selector (`pid` | `adrc`), persisted to
+    /// the control-table `OuterController{i}Mode` register on apply.
+    pub outer_controller: String,
+    /// ADRC controller bandwidth `ωc` (rad/s), persisted to `AdrcOmegaC{i}`.
+    pub adrc_omega_c: f32,
+    /// ADRC observer bandwidth `ωo` (rad/s), persisted to `AdrcOmegaO{i}`.
+    pub adrc_omega_o: f32,
+    /// ADRC nominal control gain `b0`, persisted to `AdrcB0{i}`.
+    pub adrc_b0: f32,
+    /// ADRC symmetric output limit (`0` = unlimited), persisted to
+    /// `AdrcLimit{i}`.
+    pub adrc_limit: f32,
 }
 
 impl Default for RuntimeKinematicsSlotCfg {
@@ -139,6 +151,11 @@ impl Default for RuntimeKinematicsSlotCfg {
             boundary_center: [0.0, 0.0],
             boundary_r_max: [0.0; 16],
             boundary_margin: 0.02,
+            outer_controller: "pid".to_string(),
+            adrc_omega_c: barefoc_registers::DEFAULT_ADRC_OMEGA_C,
+            adrc_omega_o: barefoc_registers::DEFAULT_ADRC_OMEGA_O,
+            adrc_b0: barefoc_registers::DEFAULT_ADRC_B0,
+            adrc_limit: barefoc_registers::DEFAULT_ADRC_LIMIT,
         }
     }
 }
@@ -519,6 +536,21 @@ pub fn parse_runtime_cfg(cfg_str: &str) -> Result<RuntimeProfileCfg, String> {
                 if let Some(v) = json_f32(k, "boundary_margin") {
                     dst.boundary_margin = v;
                 }
+                if let Some(v) = json_str(k, "outer_controller") {
+                    dst.outer_controller = v;
+                }
+                if let Some(v) = json_f32(k, "adrc_omega_c") {
+                    dst.adrc_omega_c = v;
+                }
+                if let Some(v) = json_f32(k, "adrc_omega_o") {
+                    dst.adrc_omega_o = v;
+                }
+                if let Some(v) = json_f32(k, "adrc_b0") {
+                    dst.adrc_b0 = v;
+                }
+                if let Some(v) = json_f32(k, "adrc_limit") {
+                    dst.adrc_limit = v;
+                }
             }
         }
     }
@@ -637,7 +669,12 @@ pub fn serialize_runtime_cfg(profile: &RuntimeProfileCfg) -> String {
         ));
         let r_list: Vec<String> = k.boundary_r_max.iter().map(|v| v.to_string()).collect();
         out.push_str(&format!("boundary_r_max: [{}]\n", r_list.join(", ")));
-        out.push_str(&format!("boundary_margin: {}\n\n", k.boundary_margin));
+        out.push_str(&format!("boundary_margin: {}\n", k.boundary_margin));
+        out.push_str(&format!("outer_controller: {}\n", k.outer_controller));
+        out.push_str(&format!("adrc_omega_c: {}\n", k.adrc_omega_c));
+        out.push_str(&format!("adrc_omega_o: {}\n", k.adrc_omega_o));
+        out.push_str(&format!("adrc_b0: {}\n", k.adrc_b0));
+        out.push_str(&format!("adrc_limit: {}\n\n", k.adrc_limit));
     }
 
     out.push_str("[calibration]\n");
@@ -705,6 +742,12 @@ mod tests {
         cfg.kinematics[0].boundary_center = [0.1, -0.1];
         cfg.kinematics[0].boundary_r_max = [0.65; 16];
         cfg.kinematics[0].boundary_margin = 0.03;
+        cfg.kinematics[0].outer_controller = "adrc".to_string();
+        cfg.kinematics[0].adrc_omega_c = 12.5;
+        cfg.kinematics[0].adrc_omega_o = 95.0;
+        cfg.kinematics[0].adrc_b0 = 2.25;
+        cfg.kinematics[0].adrc_limit = 40.0;
+        cfg.kinematics[1].outer_controller = "pid".to_string();
         cfg.calibration.valid = true;
         cfg.calibration.coupling_mask = 0x01;
         cfg.calibration.zero_electric_angle = [1.25, 2.5, 0.0, 0.75];
