@@ -841,6 +841,36 @@ sensors: 2, 1
 
     #[cfg(feature = "foc")]
     #[test]
+    fn uart_multibus_down_up_pins_parse_and_validate() {
+        // uart-multibus-transport task 4.2: explicit down_pin/up_pin schema.
+        let mb = SAMPLE_MINIATA_CFG.replace(
+            MINIATA_UART_BLOCK,
+            "[communication host_bus]\nprotocol: uart-multibus\nbootloader: true\nperipheral: USART1\ndown_pin: PB7\nup_pin: PB6\nbitrate: 115200\naddress: 0x40",
+        );
+        let cfg = parse_barefoc_cfg(&mb).expect("UART Multibus config");
+        let port = &cfg.communication["host_bus"];
+        assert_eq!(port.protocol, "uart-multibus");
+        assert_eq!(port.peripheral.as_deref(), Some("USART1"));
+        assert_eq!(
+            port.down_pin.as_ref().map(|p| p.as_pin_name()),
+            Some("PB7")
+        );
+        assert_eq!(port.up_pin.as_ref().map(|p| p.as_pin_name()), Some("PB6"));
+        // Down/up participate in pin-conflict accounting.
+        assert!(port.pins().iter().any(|(f, _)| *f == "down_pin"));
+        assert!(port.pins().iter().any(|(f, _)| *f == "up_pin"));
+
+        // Missing up_pin is a validation error naming the required fields.
+        let missing = SAMPLE_MINIATA_CFG.replace(
+            MINIATA_UART_BLOCK,
+            "[communication host_bus]\nprotocol: uart-multibus\nbootloader: true\ndown_pin: PB7\nbitrate: 115200",
+        );
+        let err = parse_barefoc_cfg(&missing).unwrap_err();
+        assert!(err.contains("down_pin"), "got: {err}");
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
     fn dynamic_comm_irqs_follow_resolved_peripheral() {
         let cfg_str = SAMPLE_MINIATA_CFG.replace(
             MINIATA_UART_BLOCK,

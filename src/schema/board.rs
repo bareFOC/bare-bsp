@@ -475,6 +475,14 @@ pub struct CommunicationPortConfig {
     pub tx_pin: Option<PinSpec>,
     #[serde(default, alias = "rx_sda_pin", skip_serializing_if = "Option::is_none")]
     pub rx_pin: Option<PinSpec>,
+    /// UART Multibus DOWN pin (host TX -> node RX), required when
+    /// `protocol: uart-multibus` (uart-multibus-transport D5: explicit
+    /// direction-named pins, never the tx_scl/rx_sda direction trap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub down_pin: Option<PinSpec>,
+    /// UART Multibus UP pin (node TX -> host RX, shared/GPIO-switched).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_pin: Option<PinSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sck_pin: Option<PinSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -513,6 +521,12 @@ impl CommunicationPortConfig {
         if let Some(p) = &self.rx_pin {
             out.push(("rx_pin", p));
         }
+        if let Some(p) = &self.down_pin {
+            out.push(("down_pin", p));
+        }
+        if let Some(p) = &self.up_pin {
+            out.push(("up_pin", p));
+        }
         if let Some(p) = &self.sck_pin {
             out.push(("sck_pin", p));
         }
@@ -537,7 +551,7 @@ impl CommunicationPortConfig {
         }
         let proto = self.protocol.to_ascii_lowercase();
         match proto.as_str() {
-            "i3c" | "i2c" | "spi" | "can" | "fdcan" | "uart" | "usb" | "rtt" => {}
+            "i3c" | "i2c" | "spi" | "can" | "fdcan" | "uart" | "uart-multibus" | "usb" | "rtt" => {}
             other => {
                 return Err(format!(
                     "[communication.{port_name}]: unsupported protocol '{other}'"
@@ -561,7 +575,13 @@ impl CommunicationPortConfig {
             ));
         }
 
-        if matches!(proto.as_str(), "uart" | "can" | "fdcan") && self.bitrate.is_none() {
+        if proto == "uart-multibus" && (self.down_pin.is_none() || self.up_pin.is_none()) {
+            return Err(format!(
+                "[communication.{port_name}]: protocol 'uart-multibus' requires explicit                  'down_pin' (host TX -> node RX) and 'up_pin' (node TX -> host RX) fields"
+            ));
+        }
+
+        if matches!(proto.as_str(), "uart" | "uart-multibus" | "can" | "fdcan") && self.bitrate.is_none() {
             return Err(format!(
                 "[communication.{port_name}]: bitrate is required for async protocol '{proto}'"
             ));

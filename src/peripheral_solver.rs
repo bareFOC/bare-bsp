@@ -168,7 +168,10 @@ fn norm_protocol(p: &str) -> Option<CommProtocol> {
     match p.trim().to_ascii_lowercase().as_str() {
         "i2c" => Some(CommProtocol::I2c),
         "i3c" => Some(CommProtocol::I3c),
-        "uart" => Some(CommProtocol::Uart),
+        // UART Multibus runs on a hardware USART (split DOWN/UP wiring is a
+        // board-level property expressed via down_pin/up_pin, not a
+        // different peripheral), so it resolves through the uart rows.
+        "uart" | "uart-multibus" => Some(CommProtocol::Uart),
         "spi" => Some(CommProtocol::Spi),
         "can" | "fdcan" => Some(CommProtocol::Can),
         _ => None,
@@ -194,6 +197,8 @@ fn collect_port_pins(proto: CommProtocol, port: &CommunicationPortConfig) -> Vec
         CommProtocol::Uart => {
             push("tx_pin", &port.tx_pin);
             push("rx_pin", &port.rx_pin);
+            push("down_pin", &port.down_pin);
+            push("up_pin", &port.up_pin);
         }
         CommProtocol::Spi => {
             push("sck_pin", &port.sck_pin);
