@@ -732,8 +732,16 @@ fn emit_sensor_bus_irqs(
     }
     for (_, channel) in port.dma_channels() {
         let id = sanitize_ident(channel);
+        let up = id.to_ascii_uppercase();
+        let irq = if let Some(rest) = up.strip_prefix("GPDMA1_CH") {
+            format!("GPDMA1_CHANNEL{rest}")
+        } else if let Some(rest) = up.strip_prefix("GPDMA2_CH") {
+            format!("GPDMA2_CHANNEL{rest}")
+        } else {
+            up
+        };
         code.push_str(&format!(
-            "        {id} => embassy_stm32::dma::InterruptHandler<peripherals::{id}>;\n"
+            "        {irq} => embassy_stm32::dma::InterruptHandler<peripherals::{id}>;\n"
         ));
     }
     code.push_str("    });\n\n");
