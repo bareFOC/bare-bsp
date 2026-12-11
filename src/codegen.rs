@@ -1086,7 +1086,10 @@ fn emit_per_slot_bindings(code: &mut String, board: &BarefocBoardConfig) {
         code.push_str("    /// gates its use through a `SharedEnableHandle` bit (`SHARED_SLEEP_HANDLE_BITS`).\n");
         code.push_str("    pub struct SharedDriverPins {\n");
         let mut kind_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for g in &shared_groups {
+        for g in shared_groups
+            .iter()
+            .filter(|g| g.kind != crate::schema::board::SharedPinKind::Fault)
+        {
             let kind_key = format!("{:?}", g.kind);
             let ordinal = *kind_counts.get(&kind_key).unwrap_or(&0);
             kind_counts.insert(kind_key, ordinal + 1);
@@ -1102,7 +1105,10 @@ fn emit_per_slot_bindings(code: &mut String, board: &BarefocBoardConfig) {
         code.push_str("        ($p:expr) => {\n");
         code.push_str("            $crate::bsp::embassy_bsp::SharedDriverPins {\n");
         let mut kind_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for g in &shared_groups {
+        for g in shared_groups
+            .iter()
+            .filter(|g| g.kind != crate::schema::board::SharedPinKind::Fault)
+        {
             let kind_key = format!("{:?}", g.kind);
             let ordinal = *kind_counts.get(&kind_key).unwrap_or(&0);
             kind_counts.insert(kind_key, ordinal + 1);
@@ -1114,6 +1120,75 @@ fn emit_per_slot_bindings(code: &mut String, board: &BarefocBoardConfig) {
         code.push_str("        };\n");
         code.push_str("    }\n");
         code.push_str("    pub(crate) use take_shared_driver_pins;\n\n");
+    }
+
+    // ---- EXTI fault-pin hand-off ----
+    // `fault_pin` is intentionally removed from `SharedDriverPins` and the
+    // per-slot structs above so a single async EXTI task can own it instead of
+    // the gate-driver slot silently dropping it.
+    let fault_pin = board
+        .motor_driver
+        .values()
+        .find_map(|gd| gd.fault_pin.as_ref())
+        .or_else(|| {
+            shared_groups
+                .iter()
+                .find(|g| g.kind == crate::schema::board::SharedPinKind::Fault)
+                .map(|g| &g.spec)
+        });
+    if let Some(fp) = fault_pin {
+        let pin = sanitize_ident(&fp.pin);
+        let is_stm32 = mcu.to_ascii_lowercase().starts_with("stm32");
+        let line: u32 = fp
+            .pin
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .unwrap_or(0);
+        code.push_str("    /// EXTI-owned fault input (handed off from the gate-driver slot).\n");
+        code.push_str("    pub struct FaultPinPeripherals {\n");
+        code.push_str(&format!(
+            "        pub pin: Peri<'static, peripherals::{pin}>,\n"
+        ));
+        if is_stm32 {
+            code.push_str(&format!(
+                "        pub exti: Peri<'static, peripherals::EXTI{line}>,\n"
+            ));
+        }
+        code.push_str("    }\n\n");
+        code.push_str("    macro_rules! take_fault_pin_peripherals {\n");
+        code.push_str("        ($p:expr) => {\n");
+        code.push_str("            $crate::bsp::embassy_bsp::FaultPinPeripherals {\n");
+        code.push_str(&format!("                pin: $p.{pin},\n"));
+        if is_stm32 {
+            code.push_str(&format!("                exti: $p.EXTI{line},\n"));
+        }
+        code.push_str("            }\n        };\n    }\n");
+        code.push_str("    pub(crate) use take_fault_pin_peripherals;\n\n");
+        if is_stm32 {
+            // nFAULT is open-drain / pulled up: active-low unless the PinSpec
+            // is explicitly inverted.
+            code.push_str(&format!(
+                "    /// Physical fault input is active-low when the pin is not inverted.\n    pub const FAULT_PIN_ACTIVE_LOW: bool = {};\n\n",
+                !fp.inverted
+            ));
+            let mcu_l = mcu.to_ascii_lowercase();
+            let irq = if mcu_l.starts_with("stm32h5") || mcu_l.starts_with("stm32h7") {
+                format!("EXTI{line}")
+            } else {
+                match line {
+                    0..=4 => format!("EXTI{line}"),
+                    5..=9 => "EXTI9_5".to_string(),
+                    _ => "EXTI15_10".to_string(),
+                }
+            };
+            code.push_str("    embassy_stm32::bind_interrupts!(pub struct FaultIrqs {\n");
+            code.push_str(&format!(
+                "        {irq} => embassy_stm32::exti::InterruptHandler<embassy_stm32::interrupt::typelevel::{irq}>;\n"
+            ));
+            code.push_str("    });\n\n");
+        }
     }
 
     // ---- SharedEnableHandle bits per driver slot (1 << slot_idx) ----
@@ -1191,11 +1266,6 @@ fn emit_per_slot_bindings(code: &mut String, board: &BarefocBoardConfig) {
             if let Some(p) = gd.sleep_pin.as_ref() {
                 if !is_shared(crate::schema::board::SharedPinKind::Sleep) {
                     field(code, "sleep", p);
-                }
-            }
-            if let Some(p) = gd.fault_pin.as_ref() {
-                if !is_shared(crate::schema::board::SharedPinKind::Fault) {
-                    field(code, "fault", p);
                 }
             }
         };

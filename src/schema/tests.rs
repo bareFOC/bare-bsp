@@ -1218,17 +1218,20 @@ bus: sensor_bus
         assert!(generated.contains("pub type Slot1Timer = peripherals::TIM1;"));
         assert!(generated.contains("pub timer: Peri<'static, Slot1Timer>"));
 
-        // Shared sleep/fault pins are emitted exactly once in SharedDriverPins,
+        // Shared sleep pin is emitted exactly once in SharedDriverPins,
         // with SharedEnableHandle bits 0x01 / 0x02 per sharing slot.
         assert!(generated.contains("pub struct SharedDriverPins"));
         assert!(generated.contains("pub sleep_0: Peri<'static, peripherals::PB15>"));
-        assert!(generated.contains("pub fault_0: Peri<'static, peripherals::PA3>"));
         assert!(generated.contains("SHARED_SLEEP_HANDLE_BITS: [u8; 2] = [1, 2"));
         assert_eq!(
             generated.match_indices("shared_sleep_idx: Some(0)").count(),
             2,
             "both slots share sleep group 0 in DRIVER_SLOT_METAS"
         );
+        // fault_pin is handed off to the EXTI-owned struct, not the slot/shared pins.
+        assert!(generated.contains("pub struct FaultPinPeripherals"));
+        assert!(generated.contains("pub pin: Peri<'static, peripherals::PA3>"));
+        assert!(generated.contains("pub exti: Peri<'static, peripherals::EXTI3>"));
         // Shared pins must not be duplicated into per-slot structs.
         assert!(!generated.contains("pub sleep: Peri"));
         assert!(!generated.contains("pub fault: Peri"));
