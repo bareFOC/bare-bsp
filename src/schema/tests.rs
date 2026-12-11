@@ -1408,3 +1408,73 @@ type: virtual
         );
         parse_barefoc_cfg(&fixed).expect("disjoint timer channels should parse");
     }
+    #[cfg(feature = "foc")]
+    const SENSOR_DMA_CFG: &str = r#"
+[board]
+name: sensor-dma-test
+mcu: stm32g431cb
+
+[safety]
+max_voltage: 12.0
+
+[communication sensor_bus]
+protocol: i2c
+role: master
+scl_pin: PB8
+sda_pin: PB9
+tx_dma: DMA1_CH1
+rx_dma: DMA1_CH2
+irq: I2C1_EV
+
+[motor_driver m0]
+type: drv8411a
+topology: h_bridge
+high_pwm_pin: PA8
+low_pwm_pin: PB15
+
+[sensor s0]
+type: tmag5273
+bus: sensor_bus
+"#;
+
+    /// Task 1.3: optional DMA/IRQ keys are parsed and emitted only when present.
+    #[cfg(feature = "foc")]
+    #[test]
+    fn sensor_bus_dma_fields_are_optional_and_emitted() {
+        let cfg = parse_barefoc_cfg(SENSOR_DMA_CFG).expect("dma sensor cfg should parse");
+        let port = &cfg.communication["sensor_bus"];
+        assert_eq!(port.tx_dma.as_deref(), Some("DMA1_CH1"));
+        assert_eq!(port.rx_dma.as_deref(), Some("DMA1_CH2"));
+        assert_eq!(port.irq.as_deref(), Some("I2C1_EV"));
+
+        let generated = crate::codegen::generate_bsp_rust_code(&cfg);
+        assert!(generated.contains("pub tx_dma: Peri<'static, peripherals::DMA1_CH1>"));
+        assert!(generated.contains("pub rx_dma: Peri<'static, peripherals::DMA1_CH2>"));
+        assert!(generated.contains("SensorBus0Irqs"));
+
+        // A board without the keys generates exactly the blocking struct.
+        let blocking = parse_barefoc_cfg(HYBRID_CFG).expect("hybrid cfg should parse");
+        let generated_blocking = crate::codegen::generate_bsp_rust_code(&blocking);
+        assert!(!generated_blocking.contains("tx_dma"));
+        assert!(!generated_blocking.contains("rx_dma"));
+        assert!(!generated_blocking.contains("SensorBus0Irqs"));
+    }
+
+    /// Task 1.3: DMA channel conflicts are rejected.
+    #[cfg(feature = "foc")]
+    #[test]
+    fn sensor_bus_dma_conflicts_are_rejected() {
+        // Same channel for tx and rx on one port.
+        let same = SENSOR_DMA_CFG.replace("rx_dma: DMA1_CH2", "rx_dma: DMA1_CH1");
+        let err = parse_barefoc_cfg(&same).unwrap_err();
+        assert!(err.contains("tx_dma and rx_dma must be different"), "got: {err}");
+
+        // Shared channel across two communication ports.
+        let shared = SENSOR_DMA_CFG.replace(
+            "[sensor s0]",
+            "[communication other_bus]\nprotocol: spi\nrole: master\nsck_pin: PA5\nmiso_pin: PA6\ntx_dma: DMA1_CH1\n\n[sensor s0]",
+        );
+        let err = parse_barefoc_cfg(&shared).unwrap_err();
+        assert!(err.contains("DMA conflict"), "got: {err}");
+        assert!(err.contains("DMA1_CH1"), "got: {err}");
+    }

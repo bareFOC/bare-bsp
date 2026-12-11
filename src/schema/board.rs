@@ -493,6 +493,15 @@ pub struct CommunicationPortConfig {
     pub can_enable_pin: Option<PinSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<u8>,
+    /// Optional TX DMA channel for an async sensor bus (e.g. `GPDMA1_CH0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_dma: Option<String>,
+    /// Optional RX DMA channel for an async sensor bus (e.g. `GPDMA1_CH1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx_dma: Option<String>,
+    /// Optional interrupt-binding opt-in for an async sensor bus (e.g. `I2C1_EV`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub irq: Option<String>,
 }
 
 impl CommunicationPortConfig {
@@ -507,8 +516,7 @@ impl CommunicationPortConfig {
     }
 
     /// Returns all configured pins on this communication port.
-    pub fn pins(&self) -> Vec<(&'static str, &PinSpec)> {
-        let mut out = Vec::new();
+    pub fn pins(&self) -> Vec<(&'static str, &PinSpec)> {        let mut out = Vec::new();
         if let Some(p) = &self.scl_pin {
             out.push(("scl_pin", p));
         }
@@ -538,6 +546,24 @@ impl CommunicationPortConfig {
         }
         if let Some(p) = &self.can_enable_pin {
             out.push(("can_enable_pin", p));
+        }
+        out
+    }
+
+    /// Returns all configured DMA channel identifiers on this port as
+    /// `(field_name, channel)` pairs. Empty for boards that keep the blocking
+    /// path.
+    pub fn dma_channels(&self) -> Vec<(&'static str, &str)> {
+        let mut out = Vec::new();
+        if let Some(c) = self.tx_dma.as_deref() {
+            if !c.trim().is_empty() {
+                out.push(("tx_dma", c));
+            }
+        }
+        if let Some(c) = self.rx_dma.as_deref() {
+            if !c.trim().is_empty() {
+                out.push(("rx_dma", c));
+            }
         }
         out
     }
@@ -594,6 +620,25 @@ impl CommunicationPortConfig {
             ));
         }
 
+        if let (Some(tx), Some(rx)) = (self.tx_dma.as_deref(), self.rx_dma.as_deref()) {
+            let (tx, rx) = (tx.trim(), rx.trim());
+            if !tx.is_empty() && tx.eq_ignore_ascii_case(rx) {
+                return Err(format!(
+                    "[communication.{port_name}]: tx_dma and rx_dma must be different DMA channels (both '{tx}')"
+                ));
+            }
+        }
+        if !self.dma_channels().is_empty() && !matches!(proto.as_str(), "i2c" | "i3c" | "spi") {
+            return Err(format!(
+                "[communication.{port_name}]: tx_dma / rx_dma are only valid on i2c/i3c/spi buses"
+            ));
+        }
+        if self.irq.is_some() && role == "target" {
+            return Err(format!(
+                "[communication.{port_name}]: irq binding is only valid on a master sensor bus"
+            ));
+        }
+
         Ok(())
     }
 }
@@ -603,8 +648,20 @@ pub fn validate_communication_ports(
     ports: &BTreeMap<String, CommunicationPortConfig>,
 ) -> Result<(), String> {
     let mut claimed_pins: BTreeMap<String, String> = BTreeMap::new();
+    let mut claimed_dma: BTreeMap<String, String> = BTreeMap::new();
     for (port_name, port) in ports {
         port.validate(port_name)?;
+        for (field_name, channel) in port.dma_channels() {
+            let ch = channel.trim().to_ascii_uppercase();
+            if ch.is_empty() {
+                continue;
+            }
+            if let Some(prev_port) = claimed_dma.insert(ch.clone(), port_name.clone()) {
+                return Err(format!(
+                    "DMA conflict: channel {ch} ({field_name}) in [communication.{port_name}] is already claimed by [communication.{prev_port}]"
+                ));
+            }
+        }
         for (field_name, pin_spec) in port.pins() {
             let pin = pin_spec.as_pin_name().to_ascii_uppercase();
             if pin.is_empty() {

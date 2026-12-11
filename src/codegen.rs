@@ -698,6 +698,47 @@ fn select_sensor_i2c_bus(board: &BarefocBoardConfig) -> Option<&CommunicationPor
         .find(|p| is_i2c(p) && p.role.eq_ignore_ascii_case("both"))
 }
 
+/// Emits a `bind_interrupts!` struct for an async sensor bus.
+///
+/// Only called when the board port declares an `irq:` opt-in, so blocking
+/// boards generate no extra items. Binds the peripheral event/error (I2C) or
+/// instance (SPI) interrupt plus any declared DMA channel interrupts.
+fn emit_sensor_bus_irqs(
+    code: &mut String,
+    name: &str,
+    proto: &str,
+    peripheral: &str,
+    port: &CommunicationPortConfig,
+) {
+    let p = peripheral.trim().to_ascii_uppercase();
+    code.push_str(&format!(
+        "    embassy_stm32::bind_interrupts!(pub struct {name} {{\n"
+    ));
+    match proto {
+        "i2c" => {
+            code.push_str(&format!(
+                "        {p}_EV => embassy_stm32::i2c::EventInterruptHandler<peripherals::{p}>;\n"
+            ));
+            code.push_str(&format!(
+                "        {p}_ER => embassy_stm32::i2c::ErrorInterruptHandler<peripherals::{p}>;\n"
+            ));
+        }
+        "spi" => {
+            code.push_str(&format!(
+                "        {p} => embassy_stm32::spi::InterruptHandler<peripherals::{p}>;\n"
+            ));
+        }
+        _ => {}
+    }
+    for (_, channel) in port.dma_channels() {
+        let id = sanitize_ident(channel);
+        code.push_str(&format!(
+            "        {id} => embassy_stm32::dma::InterruptHandler<peripherals::{id}>;\n"
+        ));
+    }
+    code.push_str("    });\n\n");
+}
+
 /// Emits a dynamic `bind_interrupts!` `CommIrqs` struct for the resolved peripheral.
 ///
 /// Supports any auto-resolved instance: `FDCANx`, `CANx`, `I2Cx`, `I3Cx`, `USARTx`, `UARTx`, `LPUARTx`.
@@ -1380,6 +1421,16 @@ fn emit_per_slot_bindings(code: &mut String, board: &BarefocBoardConfig) {
         let sda_i = sanitize_ident(&sda.pin);
         code.push_str(&format!("        pub scl: Peri<'static, peripherals::{scl_i}>,\n"));
         code.push_str(&format!("        pub sda: Peri<'static, peripherals::{sda_i}>,\n"));
+        let mut dma_take = String::new();
+        if let Some(port) = port {
+            for (field, channel) in port.dma_channels() {
+                let id = sanitize_ident(channel);
+                code.push_str(&format!(
+                    "        pub {field}: Peri<'static, peripherals::{id}>,\n"
+                ));
+                dma_take.push_str(&format!("                {field}: $p.{id},\n"));
+            }
+        }
         code.push_str("    }\n\n");
         code.push_str(&format!("    macro_rules! take_i2c_sensor_bus{bus_idx}_peripherals {{\n"));
         code.push_str("        ($p:expr) => {\n");
@@ -1387,12 +1438,24 @@ fn emit_per_slot_bindings(code: &mut String, board: &BarefocBoardConfig) {
         code.push_str(&format!("                bus: $p.{ident},\n"));
         code.push_str(&format!("                scl: $p.{scl_i},\n"));
         code.push_str(&format!("                sda: $p.{sda_i},\n"));
+        code.push_str(&dma_take);
         code.push_str("            }\n");
         code.push_str("        };\n");
         code.push_str("    }\n");
         code.push_str(&format!(
             "    pub(crate) use take_i2c_sensor_bus{bus_idx}_peripherals;\n\n"
         ));
+        if let Some(port) = port {
+            if port.irq.is_some() {
+                emit_sensor_bus_irqs(
+                    code,
+                    &format!("SensorBus{bus_idx}Irqs"),
+                    "i2c",
+                    ident,
+                    port,
+                );
+            }
+        }
         i2c_emitted.push(bus_idx);
     }
 
@@ -1439,6 +1502,16 @@ fn emit_per_slot_bindings(code: &mut String, board: &BarefocBoardConfig) {
                 cs_take = format!("                cs: $p.{cs_i},\n");
             }
         }
+        let mut dma_take = String::new();
+        if let Some(port) = port {
+            for (field, channel) in port.dma_channels() {
+                let id = sanitize_ident(channel);
+                code.push_str(&format!(
+                    "        pub {field}: Peri<'static, peripherals::{id}>,\n"
+                ));
+                dma_take.push_str(&format!("                {field}: $p.{id},\n"));
+            }
+        }
         code.push_str("    }\n\n");
         code.push_str(&format!("    macro_rules! take_spi_sensor_bus{bus_idx}_peripherals {{\n"));
         code.push_str("        ($p:expr) => {\n");
@@ -1448,12 +1521,24 @@ fn emit_per_slot_bindings(code: &mut String, board: &BarefocBoardConfig) {
         code.push_str(&format!("                miso: $p.{miso_i},\n"));
         code.push_str(&mosi_take);
         code.push_str(&cs_take);
+        code.push_str(&dma_take);
         code.push_str("            }\n");
         code.push_str("        };\n");
         code.push_str("    }\n");
         code.push_str(&format!(
             "    pub(crate) use take_spi_sensor_bus{bus_idx}_peripherals;\n\n"
         ));
+        if let Some(port) = port {
+            if port.irq.is_some() {
+                emit_sensor_bus_irqs(
+                    code,
+                    &format!("SensorBus{bus_idx}Irqs"),
+                    "spi",
+                    ident,
+                    port,
+                );
+            }
+        }
         spi_emitted.push(bus_idx);
     }
 
@@ -1645,6 +1730,14 @@ fn emit_embassy_stm32_bindings(
             code.push_str(&format!("        pub bus: Peri<'static, peripherals::{bus_ident}>,\n"));
             code.push_str(&format!("        pub scl: Peri<'static, peripherals::{scl}>,\n"));
             code.push_str(&format!("        pub sda: Peri<'static, peripherals::{sda}>,\n"));
+            let mut dma_take = String::new();
+            for (field, channel) in sbus.dma_channels() {
+                let id = sanitize_ident(channel);
+                code.push_str(&format!(
+                    "        pub {field}: Peri<'static, peripherals::{id}>,\n"
+                ));
+                dma_take.push_str(&format!("                {field}: $p.{id},\n"));
+            }
             code.push_str("    }\n\n");
             code.push_str("    macro_rules! take_sensor_bus_peripherals {\n");
             code.push_str("        ($p:expr) => {\n");
@@ -1652,6 +1745,7 @@ fn emit_embassy_stm32_bindings(
             code.push_str(&format!("                bus: $p.{bus_ident},\n"));
             code.push_str(&format!("                scl: $p.{scl},\n"));
             code.push_str(&format!("                sda: $p.{sda},\n"));
+            code.push_str(&dma_take);
             code.push_str("            }\n");
             code.push_str("        };\n");
             code.push_str("    }\n");
