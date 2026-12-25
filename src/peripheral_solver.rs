@@ -199,6 +199,7 @@ fn collect_port_pins(proto: CommProtocol, port: &CommunicationPortConfig) -> Vec
             push("rx_pin", &port.rx_pin);
             push("down_pin", &port.down_pin);
             push("up_pin", &port.up_pin);
+            push("de_pin", &port.de_pin);
         }
         CommProtocol::Spi => {
             push("sck_pin", &port.sck_pin);

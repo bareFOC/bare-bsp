@@ -483,6 +483,12 @@ pub struct CommunicationPortConfig {
     /// UART Multibus UP pin (node TX -> host RX, shared/GPIO-switched).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub up_pin: Option<PinSpec>,
+    /// Optional RS-485 transceiver direction-enable pin (1-pin `DE` tied to
+    /// `/RE`). When set on a `protocol: uart-multibus` port, the target
+    /// asserts it before TX and releases it after hardware `TC`. Supports the
+    /// Klipper `!` active-low modifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub de_pin: Option<PinSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sck_pin: Option<PinSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -534,6 +540,9 @@ impl CommunicationPortConfig {
         }
         if let Some(p) = &self.up_pin {
             out.push(("up_pin", p));
+        }
+        if let Some(p) = &self.de_pin {
+            out.push(("de_pin", p));
         }
         if let Some(p) = &self.sck_pin {
             out.push(("sck_pin", p));
@@ -601,10 +610,23 @@ impl CommunicationPortConfig {
             ));
         }
 
-        if proto == "uart-multibus" && (self.down_pin.is_none() || self.up_pin.is_none()) {
-            return Err(format!(
-                "[communication.{port_name}]: protocol 'uart-multibus' requires explicit                  'down_pin' (host TX -> node RX) and 'up_pin' (node TX -> host RX) fields"
-            ));
+        if proto == "uart-multibus" {
+            let has_split = self.down_pin.is_some() && self.up_pin.is_some();
+            let has_txrx = self.tx_pin.is_some() && self.rx_pin.is_some();
+            if self.de_pin.is_some() {
+                // RS-485 half-duplex: DE replaces the shared-UP direction
+                // switching, so a plain TX/RX pair is sufficient; the legacy
+                // DOWN/UP split pair remains accepted.
+                if !has_split && !has_txrx {
+                    return Err(format!(
+                        "[communication.{port_name}]: protocol 'uart-multibus' with 'de_pin' requires either 'tx_pin' + 'rx_pin' or 'down_pin' + 'up_pin'"
+                    ));
+                }
+            } else if !has_split {
+                return Err(format!(
+                    "[communication.{port_name}]: protocol 'uart-multibus' requires explicit                  'down_pin' (host TX -> node RX) and 'up_pin' (node TX -> host RX) fields"
+                ));
+            }
         }
 
         if matches!(proto.as_str(), "uart" | "uart-multibus" | "can" | "fdcan") && self.bitrate.is_none() {

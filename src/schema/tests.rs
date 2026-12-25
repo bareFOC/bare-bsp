@@ -871,6 +871,41 @@ sensors: 2, 1
 
     #[cfg(feature = "foc")]
     #[test]
+    fn uart_multibus_de_pin_accepts_tx_rx_or_down_up() {
+        // RS-485 DE profile: tx/rx pair is sufficient when de_pin is set.
+        let rs485 = SAMPLE_MINIATA_CFG.replace(
+            MINIATA_UART_BLOCK,
+            "[communication host_bus]\nprotocol: uart-multibus\nbootloader: true\nperipheral: USART1\ntx_pin: PA9\nrx_pin: PA10\nde_pin: !PA12\nbitrate: 115200\naddress: 0x40",
+        );
+        let cfg = parse_barefoc_cfg(&rs485).expect("RS-485 UART Multibus config");
+        let port = &cfg.communication["host_bus"];
+        assert_eq!(port.tx_pin.as_ref().map(|p| p.as_pin_name()), Some("PA9"));
+        assert_eq!(port.rx_pin.as_ref().map(|p| p.as_pin_name()), Some("PA10"));
+        let de = port.de_pin.as_ref().expect("de_pin parsed");
+        assert_eq!(de.as_pin_name(), "PA12");
+        assert!(de.inverted, "! modifier must parse as active-low");
+        assert!(port.pins().iter().any(|(f, _)| *f == "de_pin"));
+        let code = crate::codegen::generate_bsp_rust_code(&cfg);
+        assert!(code.contains("PIN_COMM_DE"), "missing de_pin codegen");
+
+        // Legacy down/up pair remains accepted alongside de_pin.
+        let split = SAMPLE_MINIATA_CFG.replace(
+            MINIATA_UART_BLOCK,
+            "[communication host_bus]\nprotocol: uart-multibus\nbootloader: true\nperipheral: USART1\ndown_pin: PB7\nup_pin: PB6\nde_pin: PA12\nbitrate: 115200",
+        );
+        parse_barefoc_cfg(&split).expect("down/up + de_pin accepted");
+
+        // de_pin without any TX/RX pair is rejected.
+        let missing = SAMPLE_MINIATA_CFG.replace(
+            MINIATA_UART_BLOCK,
+            "[communication host_bus]\nprotocol: uart-multibus\nbootloader: true\nde_pin: PA12\nbitrate: 115200",
+        );
+        let err = parse_barefoc_cfg(&missing).unwrap_err();
+        assert!(err.contains("de_pin"), "got: {err}");
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
     fn dynamic_comm_irqs_follow_resolved_peripheral() {
         let cfg_str = SAMPLE_MINIATA_CFG.replace(
             MINIATA_UART_BLOCK,

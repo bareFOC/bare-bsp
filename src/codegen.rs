@@ -499,14 +499,16 @@ pub fn generate_bsp_rust_code(board: &BarefocBoardConfig) -> String {
         let rx_sda = host.primary_rx_sda_pin().cloned();
         code.push_str(&format!("pub const PIN_COMM_TX_SCL: Option<PinMeta> = {};\n", option_pin_meta(&tx_scl)));
         code.push_str(&format!("pub const PIN_COMM_RX_SDA: Option<PinMeta> = {};\n", option_pin_meta(&rx_sda)));
-        code.push_str(&format!("pub const PIN_CAN_ENABLE: Option<PinMeta> = {};\n\n", option_pin_meta(&host.can_enable_pin)));
+        code.push_str(&format!("pub const PIN_CAN_ENABLE: Option<PinMeta> = {};\n", option_pin_meta(&host.can_enable_pin)));
+        code.push_str(&format!("pub const PIN_COMM_DE: Option<PinMeta> = {};\n\n", option_pin_meta(&host.de_pin)));
     } else {
         code.push_str("pub const COMM_PRIMARY_TRANSPORT: &str = \"uart\";\n");
         code.push_str("pub const COMM_BITRATE: u32 = 250000;\n");
         code.push_str("pub const COMM_ADDRESS: Option<u8> = None;\n");
         code.push_str("pub const PIN_COMM_TX_SCL: Option<PinMeta> = None;\n");
         code.push_str("pub const PIN_COMM_RX_SDA: Option<PinMeta> = None;\n");
-        code.push_str("pub const PIN_CAN_ENABLE: Option<PinMeta> = None;\n\n");
+        code.push_str("pub const PIN_CAN_ENABLE: Option<PinMeta> = None;\n");
+        code.push_str("pub const PIN_COMM_DE: Option<PinMeta> = None;\n\n");
     }
 
     // Sensor constants
@@ -1804,6 +1806,17 @@ fn emit_embassy_stm32_bindings(
         ) {
             code.push_str(&format!("    pub type SensorBusPeripheral = peripherals::{bus_ident};\n"));
             code.push_str(&format!("    pub const SENSOR_BUS_PAC: embassy_stm32::pac::i2c::I2c = embassy_stm32::pac::{bus_ident};\n"));
+            if let (Some(scl_port), Some(scl_pin_num), Some(sda_port), Some(sda_pin_num)) = (
+                scl.get(1..2),
+                scl.get(2..).and_then(|n| n.parse::<usize>().ok()),
+                sda.get(1..2),
+                sda.get(2..).and_then(|n| n.parse::<usize>().ok()),
+            ) {
+                code.push_str(&format!("    pub const SENSOR_BUS_SCL_PORT: embassy_stm32::pac::gpio::Gpio = embassy_stm32::pac::GPIO{scl_port};\n"));
+                code.push_str(&format!("    pub const SENSOR_BUS_SCL_PIN: usize = {scl_pin_num};\n"));
+                code.push_str(&format!("    pub const SENSOR_BUS_SDA_PORT: embassy_stm32::pac::gpio::Gpio = embassy_stm32::pac::GPIO{sda_port};\n"));
+                code.push_str(&format!("    pub const SENSOR_BUS_SDA_PIN: usize = {sda_pin_num};\n"));
+            }
             code.push_str("    pub struct SensorBusPeripherals {\n");
             code.push_str(&format!("        pub bus: Peri<'static, peripherals::{bus_ident}>,\n"));
             code.push_str(&format!("        pub scl: Peri<'static, peripherals::{scl}>,\n"));
