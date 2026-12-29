@@ -206,12 +206,57 @@ impl BarefocBoardConfig {
     }
 
     /// Returns the combined `supported_mask` bitmask across all sensor instances.
+    ///
+    /// When no static `[sensor ...]` blocks are declared, falls back to the
+    /// default capability mask of any `role: master` / `role: both` sensor
+    /// bus (`i2c` / `i3c` / `spi`) so dynamic runtime discovery and assignment
+    /// remain compiled in.
     pub fn supported_sensors_mask(&self) -> u16 {
         let mut mask = 0u16;
         for s in self.sensor.values() {
             mask |= s.supported_mask(&self.communication);
         }
+        if mask == 0 {
+            for p in self.communication.values() {
+                let role = p.role.to_ascii_lowercase();
+                if role == "master" || role == "both" {
+                    mask |= SensorType::default_mask_for_protocol(&p.protocol);
+                }
+            }
+        }
         mask
+    }
+
+    /// Returns `true` if any supported sensor slot uses an I2C transport.
+    pub fn has_i2c_sensors(&self) -> bool {
+        let mask = self.supported_sensors_mask();
+        let bit = |t: SensorType| (mask & (1u16 << (t as u16))) != 0;
+        bit(SensorType::Tmag5273) || bit(SensorType::As5600) || bit(SensorType::As5048b)
+    }
+
+    /// Returns `true` if any supported sensor slot uses an SPI or SSI transport.
+    pub fn has_spi_sensors(&self) -> bool {
+        let mask = self.supported_sensors_mask();
+        let bit = |t: SensorType| (mask & (1u16 << (t as u16))) != 0;
+        bit(SensorType::As5047p)
+            || bit(SensorType::As5048a)
+            || bit(SensorType::Ma730)
+            || bit(SensorType::Mt6701)
+            || bit(SensorType::GenericSsi)
+    }
+
+    /// Returns `true` if any supported sensor slot uses an SSI transport.
+    pub fn has_ssi_sensors(&self) -> bool {
+        let mask = self.supported_sensors_mask();
+        let bit = |t: SensorType| (mask & (1u16 << (t as u16))) != 0;
+        bit(SensorType::Mt6701) || bit(SensorType::GenericSsi)
+    }
+
+    /// Returns `true` if any supported sensor slot uses QEI or Hall inputs.
+    pub fn has_qei_sensors(&self) -> bool {
+        let mask = self.supported_sensors_mask();
+        let bit = |t: SensorType| (mask & (1u16 << (t as u16))) != 0;
+        bit(SensorType::Qei) || bit(SensorType::Hall)
     }
 
     /// Resolves safe boot pin states by auto-deriving from `[gate_driver]` (and
@@ -2110,7 +2155,16 @@ pub fn validate_sensors(
     mcu: &str,
 ) -> Result<(), String> {
     if sensors.is_empty() {
-        return Err("At least one [sensor.<name>] section is required".to_string());
+        let has_dynamic_sensor_bus = comm.values().any(|p| {
+            let role = p.role.to_ascii_lowercase();
+            let proto = p.protocol.to_ascii_lowercase();
+            (role == "master" || role == "both")
+                && matches!(proto.as_str(), "i2c" | "i3c" | "spi")
+        });
+        if !has_dynamic_sensor_bus {
+            return Err("At least one [sensor.<name>] section is required".to_string());
+        }
+        return Ok(());
     }
 
     let mut spi_cs_by_bus: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
