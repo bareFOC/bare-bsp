@@ -235,7 +235,17 @@ pub fn generate_bsp_rust_code(board: &BarefocBoardConfig) -> String {
 
     // Channel, sensor, and joint counts across all [motor_driver] blocks
     let n_motors: usize = board.total_motor_channels();
-    let n_sensors: usize = board.sensor.len().max(1);
+    let has_dynamic_sensor_bus = board.communication.values().any(|p| {
+        let role = p.role.to_ascii_lowercase();
+        let proto = p.protocol.to_ascii_lowercase();
+        (role == "master" || role == "both")
+            && matches!(proto.as_str(), "i2c" | "i3c" | "spi")
+    });
+    let n_sensors: usize = if board.sensor.is_empty() && has_dynamic_sensor_bus {
+        n_motors.min(4).max(1)
+    } else {
+        board.sensor.len().max(1)
+    };
     let n_joints: usize = board.kinematics.len();
     code.push_str(&format!("pub const N_MOTORS: usize = {n_motors};\n"));
     code.push_str(&format!("pub const N_SENSORS: usize = {n_sensors};\n"));
@@ -1471,6 +1481,23 @@ fn emit_per_slot_bindings(code: &mut String, board: &BarefocBoardConfig) {
         let list = match proto.as_deref() {
             Some("i2c") | Some("i3c") => &mut i2c_buses,
             Some("spi") => &mut spi_buses,
+            _ => continue,
+        };
+        if !list.iter().any(|(b, _)| b == bus) {
+            list.push((bus.to_string(), ident));
+        }
+    }
+    // Also expose master/both sensor buses even when no static [sensor ...] blocks exist,
+    // so blank board configs retain dynamic runtime discovery and sensor assignment.
+    for (bus, port) in &board.communication {
+        let role = port.role.to_ascii_lowercase();
+        if role != "master" && role != "both" {
+            continue;
+        }
+        let ident = resolve_comm_peripheral(port).unwrap_or_else(|| sanitize_ident(bus));
+        let list = match port.protocol.to_ascii_lowercase().as_str() {
+            "i2c" | "i3c" => &mut i2c_buses,
+            "spi" => &mut spi_buses,
             _ => continue,
         };
         if !list.iter().any(|(b, _)| b == bus) {
