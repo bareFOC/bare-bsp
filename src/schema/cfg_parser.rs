@@ -3,8 +3,8 @@ use super::board::{
 };
 #[cfg(feature = "foc")]
 use super::board::{
-    derive_coupling_mask_and_sensor_map, resolve_kinematics, validate_kinematics,
-    validate_motor_driver_pins, validate_safety_and_defaults, validate_sensors,
+    derive_coupling_mask_and_sensor_map, resolve_kinematics, validate_aux_sensors,
+    validate_kinematics, validate_motor_driver_pins, validate_safety_and_defaults, validate_sensors,
     BarefocBoardConfig, RawBarefocBoardConfig, SafetyLimits,
 };
 use super::memory::MemoryLayout;
@@ -338,6 +338,7 @@ fn serialize_json_to_klipper_cfg(root: &serde_json::Value) -> Result<String, Str
         "kinematics",
         "motor_driver",
         "sensor",
+        "aux_sensor",
         "bemf_sense",
         "assets",
     ];
@@ -352,7 +353,7 @@ fn serialize_json_to_klipper_cfg(root: &serde_json::Value) -> Result<String, Str
         if sec_obj.is_empty() {
             continue;
         }
-        let is_named_map = matches!(sec_name, "communication" | "sensor" | "kinematics")
+        let is_named_map = matches!(sec_name, "communication" | "sensor" | "aux_sensor" | "kinematics")
             || (sec_name == "motor_driver" && sec_obj.values().all(|v| v.is_object()));
         if is_named_map {
             for (sub_name, sub_val) in sec_obj {
@@ -484,6 +485,7 @@ pub fn parse_barefoc_cfg(cfg_str: &str) -> Result<BarefocBoardConfig, String> {
     solve_communication_peripherals(&raw.board.mcu, &mut raw.communication)?;
     resolve_vbus_adc(&mut raw.board)?;
     validate_sensors(&raw.sensor, &raw.communication, &raw.board.mcu)?;
+    validate_aux_sensors(&raw.aux_sensor, &raw.sensor, &raw.communication, &raw.board.mcu)?;
     validate_safety_and_defaults(&safety, &raw.defaults)?;
     validate_motor_driver_pins(&ordered_drivers)?;
     let timer_plan = crate::timer_solver::solve_board_timers(&raw.board.mcu, &ordered_drivers)?;
@@ -525,6 +527,7 @@ pub fn parse_barefoc_cfg(cfg_str: &str) -> Result<BarefocBoardConfig, String> {
         motor_driver_order,
         timer_plan,
         sensor: raw.sensor,
+        aux_sensor: raw.aux_sensor,
         bemf_sense: raw.bemf_sense,
         assets: raw.assets,
     })

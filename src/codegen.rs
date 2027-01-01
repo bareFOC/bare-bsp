@@ -500,25 +500,39 @@ pub fn generate_bsp_rust_code(board: &BarefocBoardConfig) -> String {
     // Communication bus (primary host port + bootloader ports)
     if let Some((_name, host)) = board.primary_host_port() {
         code.push_str(&format!("pub const COMM_PRIMARY_TRANSPORT: &str = \"{}\";\n", host.protocol));
-        code.push_str(&format!("pub const COMM_BITRATE: u32 = {};\n", host.bitrate.unwrap_or(250_000)));
+        code.push_str(&format!(
+            "pub const COMM_BITRATE: u32 = {};\n",
+            host.bitrate
+                .unwrap_or_else(|| crate::schema::board::default_comm_bitrate(&host.protocol))
+        ));
         code.push_str(&format!(
             "pub const COMM_ADDRESS: Option<u8> = {};\n",
             host.address.map(|a| format!("Some(0x{a:02X})")).unwrap_or_else(|| "None".to_string())
         ));
         let tx_scl = host.primary_tx_scl_pin().cloned();
         let rx_sda = host.primary_rx_sda_pin().cloned();
+        let wire_mode: u8 = match host.protocol.trim().to_ascii_lowercase().as_str() {
+            "uart-single-wire" if host.data_pin.is_some() => 1, // SingleWireHdsel
+            "uart-single-wire" => 2,                            // SingleWireTied
+            "rs485" => 3,                                       // Rs485
+            _ => 0,                                             // SplitTwoWire
+        };
         code.push_str(&format!("pub const PIN_COMM_TX_SCL: Option<PinMeta> = {};\n", option_pin_meta(&tx_scl)));
         code.push_str(&format!("pub const PIN_COMM_RX_SDA: Option<PinMeta> = {};\n", option_pin_meta(&rx_sda)));
+        code.push_str(&format!("pub const PIN_COMM_DATA: Option<PinMeta> = {};\n", option_pin_meta(&host.data_pin)));
         code.push_str(&format!("pub const PIN_CAN_ENABLE: Option<PinMeta> = {};\n", option_pin_meta(&host.can_enable_pin)));
-        code.push_str(&format!("pub const PIN_COMM_DE: Option<PinMeta> = {};\n\n", option_pin_meta(&host.de_pin)));
+        code.push_str(&format!("pub const PIN_COMM_DE: Option<PinMeta> = {};\n", option_pin_meta(&host.de_pin)));
+        code.push_str(&format!("pub const COMM_UART_WIRE_MODE: u8 = {wire_mode};\n\n"));
     } else {
         code.push_str("pub const COMM_PRIMARY_TRANSPORT: &str = \"uart\";\n");
         code.push_str("pub const COMM_BITRATE: u32 = 250000;\n");
         code.push_str("pub const COMM_ADDRESS: Option<u8> = None;\n");
         code.push_str("pub const PIN_COMM_TX_SCL: Option<PinMeta> = None;\n");
         code.push_str("pub const PIN_COMM_RX_SDA: Option<PinMeta> = None;\n");
+        code.push_str("pub const PIN_COMM_DATA: Option<PinMeta> = None;\n");
         code.push_str("pub const PIN_CAN_ENABLE: Option<PinMeta> = None;\n");
-        code.push_str("pub const PIN_COMM_DE: Option<PinMeta> = None;\n\n");
+        code.push_str("pub const PIN_COMM_DE: Option<PinMeta> = None;\n");
+        code.push_str("pub const COMM_UART_WIRE_MODE: u8 = 0;\n\n");
     }
 
     // Sensor constants
@@ -599,6 +613,56 @@ pub fn generate_bsp_rust_code(board: &BarefocBoardConfig) -> String {
         "pub const SENSOR_CANDIDATE_ADDRS: &[u8] = &[{}];\n\n",
         all_cand_str.join(", ")
     ));
+
+    // Auxiliary sensor metadata (empty slice when none configured — zero overhead)
+    code.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n");
+    code.push_str("pub enum AuxSensorRole {\n    Aux,\n    Foc,\n}\n\n");
+    code.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n");
+    code.push_str("pub struct AuxSensorConfig {\n");
+    code.push_str("    pub name: &'static str,\n");
+    code.push_str("    pub kind: &'static str,\n");
+    code.push_str("    pub driver: &'static str,\n");
+    code.push_str("    pub bus: &'static str,\n");
+    code.push_str("    pub role: AuxSensorRole,\n");
+    code.push_str("    pub allow_shared_foc: bool,\n");
+    code.push_str("    pub address: Option<u8>,\n");
+    code.push_str("    pub cs_pin: Option<PinMeta>,\n");
+    code.push_str("    pub int_pin: Option<PinMeta>,\n");
+    code.push_str("    pub rate_hz: u16,\n");
+    code.push_str("    pub accel_range_g: u8,\n");
+    code.push_str("    pub gyro_range_dps: u16,\n");
+    code.push_str("    pub tap_enable: bool,\n");
+    code.push_str("}\n\n");
+    code.push_str("pub const AUX_SENSORS: &[AuxSensorConfig] = &[\n");
+    for (aname, aux) in &board.aux_sensor {
+        let role_variant = if aux.role.eq_ignore_ascii_case("foc") {
+            "AuxSensorRole::Foc"
+        } else {
+            "AuxSensorRole::Aux"
+        };
+        let addr_str = aux
+            .address
+            .map(|a| format!("Some(0x{a:02X})"))
+            .unwrap_or_else(|| "None".to_string());
+        code.push_str(&format!(
+            "    AuxSensorConfig {{ name: \"{}\", kind: \"{}\", driver: \"{}\", bus: \"{}\", role: {}, allow_shared_foc: {}, address: {}, cs_pin: {}, int_pin: {}, rate_hz: {}, accel_range_g: {}, gyro_range_dps: {}, tap_enable: {} }},\n",
+            aname.escape_default(),
+            aux.kind.escape_default(),
+            aux.driver.escape_default(),
+            aux.bus.escape_default(),
+            role_variant,
+            aux.allow_shared_foc,
+            addr_str,
+            option_pin_meta(&aux.cs_pin),
+            option_pin_meta(&aux.int_pin),
+            aux.rate_hz,
+            aux.effective_accel_range_g(),
+            aux.effective_gyro_range_dps(),
+            aux.tap_enable,
+        ));
+    }
+    code.push_str("];\n");
+    code.push_str(&format!("pub const N_AUX_SENSORS: usize = {};\n\n", board.aux_sensor.len()));
 
     // Shared SPI CS pins metadata (inactive-high before transfers)
     let shared_spi_cs = collect_shared_spi_cs(&board.sensor, &board.communication);
@@ -763,7 +827,6 @@ fn emit_sensor_bus_irqs(
 ///
 /// Supports any auto-resolved instance: `FDCANx`, `CANx`, `I2Cx`, `I3Cx`, `USARTx`, `UARTx`, `LPUARTx`.
 fn emit_comm_irqs(code: &mut String, protocol: &str, peripheral: Option<&str>, is_h_bridge: bool) {
-    let _ = protocol;
     code.push_str("    embassy_stm32::bind_interrupts!(pub struct CommIrqs {\n");
     if let Some(p) = peripheral {
         let p = p.trim().to_ascii_uppercase();
@@ -781,7 +844,15 @@ fn emit_comm_irqs(code: &mut String, protocol: &str, peripheral: Option<&str>, i
                 // embassy-stm32 has no i3c::*InterruptHandler; I3C targets bind
                 // their own `#[interrupt] I3Cn_EV/ER` handlers in the runner.
             } else if p.starts_with("USART") || p.starts_with("UART") || p.starts_with("LPUART") {
-                code.push_str(&format!("        {p} => embassy_stm32::usart::InterruptHandler<peripherals::{p}>;\n"));
+                // UART multibus targets own the peripheral directly and bind
+                // their own `#[interrupt] USART1()` RX ring-buffer handler.
+                let is_uart_multibus = matches!(
+                    protocol,
+                    "uart-multibus" | "uart-single-wire" | "rs485"
+                );
+                if !is_uart_multibus {
+                    code.push_str(&format!("        {p} => embassy_stm32::usart::InterruptHandler<peripherals::{p}>;\n"));
+                }
             }
         }
     }
@@ -2952,6 +3023,22 @@ cs_pin: !PA15
         assert!(miniata_code.contains("pub struct SharedSpiCsPins"));
         assert!(miniata_code.contains("pub struct StatusLedPeripherals"));
         assert!(miniata_code.contains("pub const N_MOTORS: usize = 1;"));
+    }
+
+    #[test]
+    fn test_fishy_work_cfg_parses_and_codegen() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let fishy_work_cfg = std::fs::read_to_string(
+            manifest.join("../bareFOC/examples/fishy-work/barefoc.cfg"),
+        )
+        .unwrap();
+        let fishy_work = parse_barefoc_cfg(&fishy_work_cfg).unwrap();
+        let fishy_work_code = generate_bsp_rust_code(&fishy_work);
+        assert!(fishy_work_code.contains("pub const N_MOTORS: usize = 4;"));
+        assert!(fishy_work_code.contains("pub struct I2cSensorBus0Peripherals"));
+        assert!(fishy_work_code.contains("peripherals::I2C2"));
+        assert!(fishy_work_code.contains("peripherals::PB3"));
+        assert!(fishy_work_code.contains("peripherals::PB4"));
     }
 
     #[test]

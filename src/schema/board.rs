@@ -54,6 +54,8 @@ pub struct BarefocBoardConfig {
     pub timer_plan: BTreeMap<String, crate::timer_solver::SolvedDriverTimers>,
     #[serde(default)]
     pub sensor: BTreeMap<String, SensorInstanceConfig>,
+    #[serde(default)]
+    pub aux_sensor: BTreeMap<String, AuxSensorInstanceConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bemf_sense: Option<BemfSenseConfig>,
     #[serde(default)]
@@ -354,6 +356,8 @@ pub(super) struct RawBarefocBoardConfig {
     pub motor_driver: BTreeMap<String, MotorDriverConfig>,
     #[serde(default)]
     pub sensor: BTreeMap<String, SensorInstanceConfig>,
+    #[serde(default)]
+    pub aux_sensor: BTreeMap<String, AuxSensorInstanceConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bemf_sense: Option<BemfSenseConfig>,
     #[serde(default)]
@@ -492,6 +496,19 @@ impl BoardInfo {
     }
 }
 
+/// Default bus speed (Hz / baud) when `bitrate` is omitted from a `.cfg` file:
+/// - `i2c` / `i3c`: `400_000` (400 kHz)
+/// - `uart` / `uart-multibus` / `uart-single-wire` / `rs485`: `250_000` (250 kbaud)
+/// - `can` / `fdcan`: `1_000_000` (1 Mbps)
+pub fn default_comm_bitrate(protocol: &str) -> u32 {
+    match protocol.trim().to_ascii_lowercase().as_str() {
+        "i2c" | "i3c" => 400_000,
+        "can" | "fdcan" => 1_000_000,
+        "uart" | "uart-multibus" | "uart-single-wire" | "rs485" => 250_000,
+        _ => 400_000,
+    }
+}
+
 fn default_role_target() -> String {
     "target".to_string()
 }
@@ -520,18 +537,14 @@ pub struct CommunicationPortConfig {
     pub tx_pin: Option<PinSpec>,
     #[serde(default, alias = "rx_sda_pin", skip_serializing_if = "Option::is_none")]
     pub rx_pin: Option<PinSpec>,
-    /// UART Multibus DOWN pin (host TX -> node RX), required when
-    /// `protocol: uart-multibus` (uart-multibus-transport D5: explicit
-    /// direction-named pins, never the tx_scl/rx_sda direction trap).
+    /// Single-wire half-duplex data pin (STM32 `USART_CR3.HDSEL = 1`).
+    /// Used exclusively with `protocol: uart-single-wire` when TX and RX are
+    /// shorted internally onto a single GPIO pin (leaving the RX pin free).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub down_pin: Option<PinSpec>,
-    /// UART Multibus UP pin (node TX -> host RX, shared/GPIO-switched).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub up_pin: Option<PinSpec>,
+    pub data_pin: Option<PinSpec>,
     /// Optional RS-485 transceiver direction-enable pin (1-pin `DE` tied to
-    /// `/RE`). When set on a `protocol: uart-multibus` port, the target
-    /// asserts it before TX and releases it after hardware `TC`. Supports the
-    /// Klipper `!` active-low modifier.
+    /// `/RE`). Required when `protocol: rs485`; asserts before TX and releases
+    /// after hardware `TC`. Supports the Klipper `!` active-low modifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub de_pin: Option<PinSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -580,11 +593,8 @@ impl CommunicationPortConfig {
         if let Some(p) = &self.rx_pin {
             out.push(("rx_pin", p));
         }
-        if let Some(p) = &self.down_pin {
-            out.push(("down_pin", p));
-        }
-        if let Some(p) = &self.up_pin {
-            out.push(("up_pin", p));
+        if let Some(p) = &self.data_pin {
+            out.push(("data_pin", p));
         }
         if let Some(p) = &self.de_pin {
             out.push(("de_pin", p));
@@ -631,7 +641,8 @@ impl CommunicationPortConfig {
         }
         let proto = self.protocol.to_ascii_lowercase();
         match proto.as_str() {
-            "i3c" | "i2c" | "spi" | "can" | "fdcan" | "uart" | "uart-multibus" | "usb" | "rtt" => {}
+            "i3c" | "i2c" | "spi" | "can" | "fdcan" | "uart" | "uart-multibus"
+            | "uart-single-wire" | "rs485" | "usb" | "rtt" => {}
             other => {
                 return Err(format!(
                     "[communication.{port_name}]: unsupported protocol '{other}'"
@@ -655,29 +666,73 @@ impl CommunicationPortConfig {
             ));
         }
 
-        if proto == "uart-multibus" {
-            let has_split = self.down_pin.is_some() && self.up_pin.is_some();
-            let has_txrx = self.tx_pin.is_some() && self.rx_pin.is_some();
-            if self.de_pin.is_some() {
-                // RS-485 half-duplex: DE replaces the shared-UP direction
-                // switching, so a plain TX/RX pair is sufficient; the legacy
-                // DOWN/UP split pair remains accepted.
-                if !has_split && !has_txrx {
+        let has_txrx = self.tx_pin.is_some() && self.rx_pin.is_some();
+        let has_any_txrx = self.tx_pin.is_some() || self.rx_pin.is_some();
+        match proto.as_str() {
+            "uart" => {
+                if self.data_pin.is_some() {
                     return Err(format!(
-                        "[communication.{port_name}]: protocol 'uart-multibus' with 'de_pin' requires either 'tx_pin' + 'rx_pin' or 'down_pin' + 'up_pin'"
+                        "[communication.{port_name}]: protocol 'uart' does not accept 'data_pin'"
                     ));
                 }
-            } else if !has_split {
-                return Err(format!(
-                    "[communication.{port_name}]: protocol 'uart-multibus' requires explicit                  'down_pin' (host TX -> node RX) and 'up_pin' (node TX -> host RX) fields"
-                ));
+                if self.de_pin.is_some() {
+                    return Err(format!(
+                        "[communication.{port_name}]: protocol 'uart' does not accept 'de_pin' (use 'protocol: rs485')"
+                    ));
+                }
+                if !has_txrx {
+                    return Err(format!(
+                        "[communication.{port_name}]: protocol 'uart' requires 'tx_pin' and 'rx_pin'"
+                    ));
+                }
             }
-        }
-
-        if matches!(proto.as_str(), "uart" | "uart-multibus" | "can" | "fdcan") && self.bitrate.is_none() {
-            return Err(format!(
-                "[communication.{port_name}]: bitrate is required for async protocol '{proto}'"
-            ));
+            "uart-multibus" => {
+                if self.data_pin.is_some() {
+                    return Err(format!(
+                        "[communication.{port_name}]: protocol 'uart-multibus' does not accept 'data_pin' (use 'protocol: uart-single-wire')"
+                    ));
+                }
+                if self.de_pin.is_some() {
+                    return Err(format!(
+                        "[communication.{port_name}]: protocol 'uart-multibus' does not accept 'de_pin' (use 'protocol: rs485')"
+                    ));
+                }
+                if !has_txrx {
+                    return Err(format!(
+                        "[communication.{port_name}]: protocol 'uart-multibus' requires 'tx_pin' and 'rx_pin'"
+                    ));
+                }
+            }
+            "uart-single-wire" => {
+                if self.de_pin.is_some() {
+                    return Err(format!(
+                        "[communication.{port_name}]: protocol 'uart-single-wire' does not accept 'de_pin' (use 'protocol: rs485')"
+                    ));
+                }
+                if self.data_pin.is_some() && has_any_txrx {
+                    return Err(format!(
+                        "[communication.{port_name}]: protocol 'uart-single-wire' accepts either 'data_pin' alone (HDSEL) or 'tx_pin' + 'rx_pin' (tied), not both"
+                    ));
+                }
+                if self.data_pin.is_none() && !has_txrx {
+                    return Err(format!(
+                        "[communication.{port_name}]: protocol 'uart-single-wire' requires either 'data_pin' (HDSEL) or 'tx_pin' + 'rx_pin' (tied)"
+                    ));
+                }
+            }
+            "rs485" => {
+                if self.data_pin.is_some() {
+                    return Err(format!(
+                        "[communication.{port_name}]: protocol 'rs485' does not accept 'data_pin'"
+                    ));
+                }
+                if self.de_pin.is_none() || !has_txrx {
+                    return Err(format!(
+                        "[communication.{port_name}]: protocol 'rs485' requires 'de_pin', 'tx_pin', and 'rx_pin'"
+                    ));
+                }
+            }
+            _ => {}
         }
 
         if (self.mux.is_some() || self.mux_address.is_some()) && (proto != "i2c" || role == "target")
@@ -2300,6 +2355,263 @@ pub fn validate_sensors(
                         "Shared SPI bus '{bus_name}' has {count} sensors but only {cs_count} distinct cs_pin entries"
                     ));
                 }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn default_aux_role() -> String {
+    "aux".to_string()
+}
+
+fn default_aux_rate_hz() -> u16 {
+    200
+}
+
+/// Named `[aux_sensor <name>]` instance configuration for typed auxiliary sensors
+/// (accelerometers, 6-axis IMUs, magnetometers) polled outside the FOC ISR.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AuxSensorInstanceConfig {
+    /// Logical sensor class: `"imu6"`, `"accel3"`, or `"mag3"`.
+    pub kind: String,
+    /// Driver identifier: `"lsm6dsv"`, `"stk8328"`, or `"tmag5273"`.
+    pub driver: String,
+    /// Declared `[communication.<name>]` key or recognized hardware peripheral (e.g. `i2c1`, `spi2`).
+    pub bus: String,
+    /// Bus-sharing role: `"aux"` (default, armed-safe) or `"foc"` (requires `allow_shared_foc: true`).
+    #[serde(default = "default_aux_role")]
+    pub role: String,
+    /// Explicit opt-in required when `role` is `"foc"`.
+    #[serde(default)]
+    pub allow_shared_foc: bool,
+    /// 7-bit I2C device address (required for I2C/I3C buses, rejected for SPI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<u8>,
+    /// Chip-select GPIO pin (required for SPI buses, rejected for I2C/I3C).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cs_pin: Option<PinSpec>,
+    /// Optional interrupt / data-ready / tap GPIO pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub int_pin: Option<PinSpec>,
+    /// Target polling / output data rate in Hz (must be `> 0`).
+    #[serde(default = "default_aux_rate_hz")]
+    pub rate_hz: u16,
+    /// Optional accelerometer full-scale range in ±g (defaults to `8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accel_range_g: Option<u8>,
+    /// Optional gyroscope full-scale range in ±dps (defaults to `500`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gyro_range_dps: Option<u16>,
+    /// Request hardware tap detection if supported by the driver.
+    #[serde(default)]
+    pub tap_enable: bool,
+}
+
+impl AuxSensorInstanceConfig {
+    /// Effective accelerometer range in ±g (defaults to `8`).
+    pub fn effective_accel_range_g(&self) -> u8 {
+        self.accel_range_g.unwrap_or(8)
+    }
+
+    /// Effective gyroscope range in ±dps (defaults to `500`).
+    pub fn effective_gyro_range_dps(&self) -> u16 {
+        self.gyro_range_dps.unwrap_or(500)
+    }
+
+    /// Infer the bus protocol string (`"i2c"` / `"i3c"` / `"spi"`) for this aux sensor's `bus`.
+    pub fn bus_protocol<'a>(
+        &self,
+        comm: &'a BTreeMap<String, CommunicationPortConfig>,
+    ) -> Option<&'a str> {
+        if let Some(port) = comm.get(&self.bus) {
+            Some(port.protocol.as_str())
+        } else {
+            let upper = self.bus.to_ascii_uppercase();
+            if upper.starts_with("I2C") {
+                Some("i2c")
+            } else if upper.starts_with("I3C") {
+                Some("i3c")
+            } else if upper.starts_with("SPI") {
+                Some("spi")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Validates all `[aux_sensor <name>]` sections against `[communication]`, `[sensor]`, and MCU rules.
+pub fn validate_aux_sensors(
+    aux_sensors: &BTreeMap<String, AuxSensorInstanceConfig>,
+    sensors: &BTreeMap<String, SensorInstanceConfig>,
+    comm: &BTreeMap<String, CommunicationPortConfig>,
+    mcu: &str,
+) -> Result<(), String> {
+    if aux_sensors.is_empty() {
+        return Ok(());
+    }
+
+    let mut i2c_addrs: BTreeSet<(String, u8)> = BTreeSet::new();
+    let mut spi_cs_pins: BTreeMap<String, String> = BTreeMap::new();
+    let mut claimed_aux_pins: BTreeMap<String, String> = BTreeMap::new();
+
+    // Seed with existing motor-sensor I2C addresses and SPI CS pins for collision checks.
+    for (sname, s) in sensors {
+        if let Some(bus_name) = &s.bus {
+            let bus_key = bus_name.to_ascii_uppercase();
+            if let Some(addr) = s.address {
+                i2c_addrs.insert((bus_key.clone(), addr));
+            }
+            if let Some(cs) = &s.cs_pin {
+                let pin = cs.as_pin_name().to_ascii_uppercase();
+                if !pin.is_empty() {
+                    spi_cs_pins.insert(pin, format!("[sensor.{sname}]"));
+                }
+            }
+        }
+    }
+
+    for (name, aux) in aux_sensors {
+        let kind = aux.kind.trim().to_ascii_lowercase();
+        let driver = aux.driver.trim().to_ascii_lowercase();
+        let expected_kind = match driver.as_str() {
+            "lsm6dsv" => "imu6",
+            "stk8328" => "accel3",
+            "tmag5273" => "mag3",
+            other => {
+                return Err(format!(
+                    "[aux_sensor.{name}]: unsupported driver '{other}' (expected 'lsm6dsv', 'stk8328', or 'tmag5273')"
+                ));
+            }
+        };
+        if kind != expected_kind {
+            return Err(format!(
+                "[aux_sensor.{name}]: driver '{driver}' requires kind '{expected_kind}' (found '{kind}')"
+            ));
+        }
+
+        if aux.rate_hz == 0 {
+            return Err(format!("[aux_sensor.{name}]: 'rate_hz' must be > 0"));
+        }
+
+        let role = aux.role.trim().to_ascii_lowercase();
+        match role.as_str() {
+            "aux" => {}
+            "foc" => {
+                if !aux.allow_shared_foc {
+                    return Err(format!(
+                        "[aux_sensor.{name}]: role 'foc' shares a motor encoder bus and requires 'allow_shared_foc: true'"
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "[aux_sensor.{name}]: invalid role '{other}' (expected 'aux' or 'foc')"
+                ));
+            }
+        }
+
+        let bus_name = aux.bus.trim();
+        if bus_name.is_empty() {
+            return Err(format!("[aux_sensor.{name}]: 'bus' is required"));
+        }
+        if let Some(port) = comm.get(bus_name) {
+            let port_role = port.role.to_ascii_lowercase();
+            if port_role != "master" && port_role != "both" {
+                return Err(format!(
+                    "[aux_sensor.{name}]: referenced bus '[communication.{bus_name}]' must have role 'master' or 'both' (found '{port_role}')"
+                ));
+            }
+        } else if !crate::peripheral_solver::is_recognized_hardware_peripheral(mcu, bus_name) {
+            return Err(format!(
+                "[aux_sensor.{name}]: unknown bus '{bus_name}': not a declared [communication.<name>] key and not a recognized hardware peripheral on MCU '{mcu}'"
+            ));
+        }
+
+        let proto = aux
+            .bus_protocol(comm)
+            .map(|p| p.to_ascii_lowercase())
+            .ok_or_else(|| {
+                format!(
+                    "[aux_sensor.{name}]: cannot determine bus protocol for '{bus_name}' (expected i2c, i3c, or spi)"
+                )
+            })?;
+
+        let bus_key = bus_name.to_ascii_uppercase();
+        match proto.as_str() {
+            "i2c" | "i3c" => {
+                if aux.cs_pin.is_some() {
+                    return Err(format!(
+                        "[aux_sensor.{name}]: '{proto}' bus '{bus_name}' must not specify 'cs_pin'"
+                    ));
+                }
+                let addr = aux.address.ok_or_else(|| {
+                    format!(
+                        "[aux_sensor.{name}]: '{proto}' bus '{bus_name}' requires a 7-bit 'address'"
+                    )
+                })?;
+                if addr == 0 || addr > 0x7F {
+                    return Err(format!(
+                        "[aux_sensor.{name}]: invalid 7-bit I2C address 0x{addr:02X}"
+                    ));
+                }
+                if !i2c_addrs.insert((bus_key, addr)) {
+                    return Err(format!(
+                        "[aux_sensor.{name}]: duplicate I2C address 0x{addr:02X} on bus '{bus_name}'"
+                    ));
+                }
+            }
+            "spi" => {
+                if aux.address.is_some() {
+                    return Err(format!(
+                        "[aux_sensor.{name}]: 'spi' bus '{bus_name}' must not specify 'address'"
+                    ));
+                }
+                let cs = aux.cs_pin.as_ref().ok_or_else(|| {
+                    format!(
+                        "[aux_sensor.{name}]: 'spi' bus '{bus_name}' requires 'cs_pin'"
+                    )
+                })?;
+                let cs_name = cs.as_pin_name().trim().to_ascii_uppercase();
+                if cs_name.is_empty() {
+                    return Err(format!(
+                        "[aux_sensor.{name}]: 'cs_pin' must not be empty"
+                    ));
+                }
+                if let Some(prev) = spi_cs_pins.insert(cs_name.clone(), format!("[aux_sensor.{name}]")) {
+                    return Err(format!(
+                        "Pin conflict: cs_pin '{cs_name}' in [aux_sensor.{name}] is already claimed by {prev}"
+                    ));
+                }
+                if let Some(prev) = claimed_aux_pins.insert(cs_name.clone(), format!("[aux_sensor.{name}].cs_pin")) {
+                    return Err(format!(
+                        "Pin conflict: GPIO pin '{cs_name}' in [aux_sensor.{name}].cs_pin is already claimed by {prev}"
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "[aux_sensor.{name}]: unsupported bus protocol '{other}' on '{bus_name}' (expected i2c, i3c, or spi)"
+                ));
+            }
+        }
+
+        if let Some(int_pin) = &aux.int_pin {
+            let pin_name = int_pin.as_pin_name().trim().to_ascii_uppercase();
+            if pin_name.is_empty() {
+                return Err(format!("[aux_sensor.{name}]: 'int_pin' must not be empty"));
+            }
+            if let Some(prev) = claimed_aux_pins.insert(pin_name.clone(), format!("[aux_sensor.{name}].int_pin")) {
+                return Err(format!(
+                    "Pin conflict: GPIO pin '{pin_name}' in [aux_sensor.{name}].int_pin is already claimed by {prev}"
+                ));
+            }
+            if let Some(prev) = spi_cs_pins.get(&pin_name) {
+                return Err(format!(
+                    "Pin conflict: int_pin '{pin_name}' in [aux_sensor.{name}] is already claimed as cs_pin by {prev}"
+                ));
             }
         }
     }

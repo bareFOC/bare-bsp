@@ -66,7 +66,7 @@ impl Default for RuntimeDefaultsCfg {
             lpf_velocity_tf: 0.02,
             lpf_angle_tf: 0.0,
             pwm_frequency_hz: 24_000,
-            bus_freq_hz: 1_000_000,
+            bus_freq_hz: 400_000,
         }
     }
 }

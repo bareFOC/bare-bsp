@@ -357,7 +357,14 @@ sck_pin: PB13
     }
 
     #[test]
-    fn reject_async_without_bitrate() {
+    fn default_bitrates_applied_when_omitted() {
+        assert_eq!(crate::schema::board::default_comm_bitrate("i2c"), 400_000);
+        assert_eq!(crate::schema::board::default_comm_bitrate("i3c"), 400_000);
+        assert_eq!(crate::schema::board::default_comm_bitrate("uart"), 250_000);
+        assert_eq!(crate::schema::board::default_comm_bitrate("uart-multibus"), 250_000);
+        assert_eq!(crate::schema::board::default_comm_bitrate("can"), 1_000_000);
+        assert_eq!(crate::schema::board::default_comm_bitrate("fdcan"), 1_000_000);
+
         let cfg_str = r#"
 [board]
 mcu: stm32h503kbu6
@@ -367,8 +374,13 @@ protocol: uart
 tx_pin: PA2
 rx_pin: PA3
 "#;
-        let err = parse_bareboot_cfg(cfg_str).unwrap_err();
-        assert!(err.contains("bitrate is required"), "got: {err}");
+        let parsed = parse_bareboot_cfg(cfg_str).expect("omitted bitrate should use protocol default");
+        let port = &parsed.communication["uart1"];
+        assert_eq!(port.bitrate, None);
+        assert_eq!(
+            port.bitrate.unwrap_or_else(|| crate::schema::board::default_comm_bitrate(&port.protocol)),
+            250_000
+        );
     }
 
     #[cfg(feature = "foc")]
@@ -841,43 +853,92 @@ sensors: 2, 1
 
     #[cfg(feature = "foc")]
     #[test]
-    fn uart_multibus_down_up_pins_parse_and_validate() {
-        // uart-multibus-transport task 4.2: explicit down_pin/up_pin schema.
+    fn uart_four_modes_parse_and_validate() {
+        // 1. uart-multibus: two-wire split with tx_pin + rx_pin
         let mb = SAMPLE_MINIATA_CFG.replace(
             MINIATA_UART_BLOCK,
-            "[communication host_bus]\nprotocol: uart-multibus\nbootloader: true\nperipheral: USART1\ndown_pin: PB7\nup_pin: PB6\nbitrate: 115200\naddress: 0x40",
+            "[communication host_bus]\nprotocol: uart-multibus\nbootloader: true\nperipheral: USART1\ntx_pin: PB6\nrx_pin: PB7\nbitrate: 115200\naddress: 0x40",
         );
         let cfg = parse_barefoc_cfg(&mb).expect("UART Multibus config");
         let port = &cfg.communication["host_bus"];
         assert_eq!(port.protocol, "uart-multibus");
         assert_eq!(port.peripheral.as_deref(), Some("USART1"));
-        assert_eq!(
-            port.down_pin.as_ref().map(|p| p.as_pin_name()),
-            Some("PB7")
-        );
-        assert_eq!(port.up_pin.as_ref().map(|p| p.as_pin_name()), Some("PB6"));
-        // Down/up participate in pin-conflict accounting.
-        assert!(port.pins().iter().any(|(f, _)| *f == "down_pin"));
-        assert!(port.pins().iter().any(|(f, _)| *f == "up_pin"));
+        assert_eq!(port.tx_pin.as_ref().map(|p| p.as_pin_name()), Some("PB6"));
+        assert_eq!(port.rx_pin.as_ref().map(|p| p.as_pin_name()), Some("PB7"));
+        assert!(port.pins().iter().any(|(f, _)| *f == "tx_pin"));
+        assert!(port.pins().iter().any(|(f, _)| *f == "rx_pin"));
+        let code = crate::codegen::generate_bsp_rust_code(&cfg);
+        assert!(code.contains("COMM_UART_WIRE_MODE: u8 = 0;"), "got: {code}");
 
-        // Missing up_pin is a validation error naming the required fields.
+        // Legacy down_pin/up_pin rejected.
+        let legacy = SAMPLE_MINIATA_CFG.replace(
+            MINIATA_UART_BLOCK,
+            "[communication host_bus]\nprotocol: uart-multibus\nbootloader: true\ndown_pin: PB7\nup_pin: PB6\nbitrate: 115200",
+        );
+        assert!(parse_barefoc_cfg(&legacy).is_err(), "legacy down_pin/up_pin must be rejected");
+
+        // Missing rx_pin on uart-multibus is rejected.
         let missing = SAMPLE_MINIATA_CFG.replace(
             MINIATA_UART_BLOCK,
-            "[communication host_bus]\nprotocol: uart-multibus\nbootloader: true\ndown_pin: PB7\nbitrate: 115200",
+            "[communication host_bus]\nprotocol: uart-multibus\nbootloader: true\ntx_pin: PB6\nbitrate: 115200",
         );
         let err = parse_barefoc_cfg(&missing).unwrap_err();
-        assert!(err.contains("down_pin"), "got: {err}");
-    }
+        assert!(err.contains("rx_pin"), "got: {err}");
 
-    #[cfg(feature = "foc")]
-    #[test]
-    fn uart_multibus_de_pin_accepts_tx_rx_or_down_up() {
-        // RS-485 DE profile: tx/rx pair is sufficient when de_pin is set.
+        // uart-multibus rejects de_pin and data_pin.
+        let bad_de = SAMPLE_MINIATA_CFG.replace(
+            MINIATA_UART_BLOCK,
+            "[communication host_bus]\nprotocol: uart-multibus\nbootloader: true\ntx_pin: PB6\nrx_pin: PB7\nde_pin: PA12\nbitrate: 115200",
+        );
+        assert!(parse_barefoc_cfg(&bad_de).unwrap_err().contains("de_pin"));
+
+        // 2. uart-single-wire HDSEL via data_pin
+        let hdsel = SAMPLE_MINIATA_CFG.replace(
+            MINIATA_UART_BLOCK,
+            "[communication host_bus]\nprotocol: uart-single-wire\nbootloader: true\nperipheral: USART1\ndata_pin: PB6\nbitrate: 250000\naddress: 0x40",
+        );
+        let cfg = parse_barefoc_cfg(&hdsel).expect("single-wire HDSEL config");
+        let port = &cfg.communication["host_bus"];
+        assert_eq!(port.data_pin.as_ref().map(|p| p.as_pin_name()), Some("PB6"));
+        assert!(port.pins().iter().any(|(f, _)| *f == "data_pin"));
+        let code = crate::codegen::generate_bsp_rust_code(&cfg);
+        assert!(code.contains("PIN_COMM_DATA"), "missing PIN_COMM_DATA");
+        assert!(code.contains("COMM_UART_WIRE_MODE: u8 = 1;"));
+
+        // 3. uart-single-wire tied via tx_pin + rx_pin
+        let tied = SAMPLE_MINIATA_CFG.replace(
+            MINIATA_UART_BLOCK,
+            "[communication host_bus]\nprotocol: uart-single-wire\nbootloader: true\nperipheral: USART1\ntx_pin: PB6\nrx_pin: PB7\nbitrate: 250000",
+        );
+        let cfg = parse_barefoc_cfg(&tied).expect("single-wire tied config");
+        let code = crate::codegen::generate_bsp_rust_code(&cfg);
+        assert!(code.contains("COMM_UART_WIRE_MODE: u8 = 2;"));
+
+        // Invalid single-wire combinations rejected.
+        let both = SAMPLE_MINIATA_CFG.replace(
+            MINIATA_UART_BLOCK,
+            "[communication host_bus]\nprotocol: uart-single-wire\nbootloader: true\ndata_pin: PB6\ntx_pin: PB6\nrx_pin: PB7\nbitrate: 250000",
+        );
+        assert!(parse_barefoc_cfg(&both).unwrap_err().contains("not both"));
+
+        let sw_de = SAMPLE_MINIATA_CFG.replace(
+            MINIATA_UART_BLOCK,
+            "[communication host_bus]\nprotocol: uart-single-wire\nbootloader: true\ndata_pin: PB6\nde_pin: PA12\nbitrate: 250000",
+        );
+        assert!(parse_barefoc_cfg(&sw_de).unwrap_err().contains("de_pin"));
+
+        let sw_none = SAMPLE_MINIATA_CFG.replace(
+            MINIATA_UART_BLOCK,
+            "[communication host_bus]\nprotocol: uart-single-wire\nbootloader: true\nbitrate: 250000",
+        );
+        assert!(parse_barefoc_cfg(&sw_none).unwrap_err().contains("data_pin"));
+
+        // 4. rs485 explicit protocol
         let rs485 = SAMPLE_MINIATA_CFG.replace(
             MINIATA_UART_BLOCK,
-            "[communication host_bus]\nprotocol: uart-multibus\nbootloader: true\nperipheral: USART1\ntx_pin: PA9\nrx_pin: PA10\nde_pin: !PA12\nbitrate: 115200\naddress: 0x40",
+            "[communication host_bus]\nprotocol: rs485\nbootloader: true\nperipheral: USART1\ntx_pin: PA9\nrx_pin: PA10\nde_pin: !PA12\nbitrate: 115200\naddress: 0x40",
         );
-        let cfg = parse_barefoc_cfg(&rs485).expect("RS-485 UART Multibus config");
+        let cfg = parse_barefoc_cfg(&rs485).expect("RS-485 config");
         let port = &cfg.communication["host_bus"];
         assert_eq!(port.tx_pin.as_ref().map(|p| p.as_pin_name()), Some("PA9"));
         assert_eq!(port.rx_pin.as_ref().map(|p| p.as_pin_name()), Some("PA10"));
@@ -887,21 +948,18 @@ sensors: 2, 1
         assert!(port.pins().iter().any(|(f, _)| *f == "de_pin"));
         let code = crate::codegen::generate_bsp_rust_code(&cfg);
         assert!(code.contains("PIN_COMM_DE"), "missing de_pin codegen");
+        assert!(code.contains("COMM_UART_WIRE_MODE: u8 = 3;"));
 
-        // Legacy down/up pair remains accepted alongside de_pin.
-        let split = SAMPLE_MINIATA_CFG.replace(
+        // rs485 without de_pin is rejected.
+        let missing_de = SAMPLE_MINIATA_CFG.replace(
             MINIATA_UART_BLOCK,
-            "[communication host_bus]\nprotocol: uart-multibus\nbootloader: true\nperipheral: USART1\ndown_pin: PB7\nup_pin: PB6\nde_pin: PA12\nbitrate: 115200",
+            "[communication host_bus]\nprotocol: rs485\nbootloader: true\ntx_pin: PA9\nrx_pin: PA10\nbitrate: 115200",
         );
-        parse_barefoc_cfg(&split).expect("down/up + de_pin accepted");
+        assert!(parse_barefoc_cfg(&missing_de).unwrap_err().contains("de_pin"));
 
-        // de_pin without any TX/RX pair is rejected.
-        let missing = SAMPLE_MINIATA_CFG.replace(
-            MINIATA_UART_BLOCK,
-            "[communication host_bus]\nprotocol: uart-multibus\nbootloader: true\nde_pin: PA12\nbitrate: 115200",
-        );
-        let err = parse_barefoc_cfg(&missing).unwrap_err();
-        assert!(err.contains("de_pin"), "got: {err}");
+        // Default bitrates for new protocols.
+        assert_eq!(crate::schema::board::default_comm_bitrate("uart-single-wire"), 250_000);
+        assert_eq!(crate::schema::board::default_comm_bitrate("rs485"), 250_000);
     }
 
     #[cfg(feature = "foc")]
@@ -1515,4 +1573,207 @@ bus: sensor_bus
         let err = parse_barefoc_cfg(&shared).unwrap_err();
         assert!(err.contains("DMA conflict"), "got: {err}");
         assert!(err.contains("DMA1_CH1"), "got: {err}");
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn aux_sensor_valid_i2c_and_spi_parse_and_codegen() {
+        let cfg_str = format!(
+            r#"{SAMPLE_MINIATA_CFG}
+[communication aux_i2c]
+protocol: i2c
+role: master
+peripheral: I2C1
+scl_pin: PB8
+sda_pin: PB9
+
+[aux_sensor imu]
+kind: imu6
+driver: lsm6dsv
+bus: aux_i2c
+address: 0x6A
+int_pin: PA2
+rate_hz: 240
+accel_range_g: 4
+gyro_range_dps: 1000
+tap_enable: true
+
+[aux_sensor mag]
+kind: mag3
+driver: tmag5273
+bus: aux_i2c
+address: 0x35
+rate_hz: 100
+
+[aux_sensor accel]
+kind: accel3
+driver: stk8328
+bus: SPI1
+role: foc
+allow_shared_foc: true
+cs_pin: PA4
+rate_hz: 250
+"#
+        );
+
+        let cfg = parse_barefoc_cfg(&cfg_str).expect("valid aux_sensor config should parse");
+        assert_eq!(cfg.aux_sensor.len(), 3);
+
+        let imu = &cfg.aux_sensor["imu"];
+        assert_eq!(imu.kind, "imu6");
+        assert_eq!(imu.driver, "lsm6dsv");
+        assert_eq!(imu.bus, "aux_i2c");
+        assert_eq!(imu.role, "aux");
+        assert!(!imu.allow_shared_foc);
+        assert_eq!(imu.address, Some(0x6A));
+        assert_eq!(imu.rate_hz, 240);
+        assert_eq!(imu.effective_accel_range_g(), 4);
+        assert_eq!(imu.effective_gyro_range_dps(), 1000);
+        assert!(imu.tap_enable);
+
+        let accel = &cfg.aux_sensor["accel"];
+        assert_eq!(accel.role, "foc");
+        assert!(accel.allow_shared_foc);
+        assert_eq!(accel.cs_pin.as_ref().unwrap().pin, "PA4");
+        assert_eq!(accel.effective_accel_range_g(), 8);
+        assert_eq!(accel.effective_gyro_range_dps(), 500);
+
+        let serialized = serialize_barefoc_cfg(&cfg).expect("serialize aux_sensor cfg");
+        assert!(serialized.contains("[aux_sensor imu]"));
+        let reloaded = parse_barefoc_cfg(&serialized).expect("reload serialized aux_sensor cfg");
+        assert_eq!(cfg.aux_sensor, reloaded.aux_sensor);
+
+        let code = crate::codegen::generate_bsp_rust_code(&cfg);
+        assert!(code.contains("pub const AUX_SENSORS: &[AuxSensorConfig] = &["));
+        assert!(code.contains("pub const N_AUX_SENSORS: usize = 3;"));
+        assert!(code.contains("driver: \"lsm6dsv\""));
+        assert!(code.contains("role: AuxSensorRole::Foc, allow_shared_foc: true"));
+        assert!(code.contains("address: Some(0x6A)"));
+
+        // Existing boards without [aux_sensor] emit an empty slice.
+        let base = parse_barefoc_cfg(SAMPLE_MINIATA_CFG).expect("base cfg");
+        let base_code = crate::codegen::generate_bsp_rust_code(&base);
+        assert!(base_code.contains("pub const AUX_SENSORS: &[AuxSensorConfig] = &[\n];"));
+        assert!(base_code.contains("pub const N_AUX_SENSORS: usize = 0;"));
+    }
+
+    #[cfg(feature = "foc")]
+    #[test]
+    fn aux_sensor_validation_rejects_misconfigurations() {
+        // 1. role: foc without allow_shared_foc: true
+        let foc_no_opt_in = format!(
+            r#"{SAMPLE_MINIATA_CFG}
+[aux_sensor imu]
+kind: imu6
+driver: lsm6dsv
+bus: I2C1
+role: foc
+address: 0x6A
+"#
+        );
+        let err = parse_barefoc_cfg(&foc_no_opt_in).unwrap_err();
+        assert!(err.contains("allow_shared_foc"), "got: {err}");
+
+        // 2. driver/kind mismatch
+        let mismatch = format!(
+            r#"{SAMPLE_MINIATA_CFG}
+[aux_sensor imu]
+kind: imu6
+driver: stk8328
+bus: I2C1
+address: 0x18
+"#
+        );
+        let err = parse_barefoc_cfg(&mismatch).unwrap_err();
+        assert!(err.contains("requires kind 'accel3'"), "got: {err}");
+
+        // 3. Duplicate (bus, address) collision on I2C
+        let dup_addr = format!(
+            r#"{SAMPLE_MINIATA_CFG}
+[aux_sensor imu0]
+kind: imu6
+driver: lsm6dsv
+bus: I2C1
+address: 0x6A
+
+[aux_sensor mag0]
+kind: mag3
+driver: tmag5273
+bus: I2C1
+address: 0x6A
+"#
+        );
+        let err = parse_barefoc_cfg(&dup_addr).unwrap_err();
+        assert!(err.contains("duplicate I2C address 0x6A"), "got: {err}");
+
+        // 4. Missing address on I2C
+        let no_addr = format!(
+            r#"{SAMPLE_MINIATA_CFG}
+[aux_sensor imu]
+kind: imu6
+driver: lsm6dsv
+bus: I2C1
+"#
+        );
+        let err = parse_barefoc_cfg(&no_addr).unwrap_err();
+        assert!(err.contains("requires a 7-bit 'address'"), "got: {err}");
+
+        // 5. Missing cs_pin on SPI
+        let no_cs = format!(
+            r#"{SAMPLE_MINIATA_CFG}
+[aux_sensor imu]
+kind: imu6
+driver: lsm6dsv
+bus: SPI1
+"#
+        );
+        let err = parse_barefoc_cfg(&no_cs).unwrap_err();
+        assert!(err.contains("requires 'cs_pin'"), "got: {err}");
+
+        // 6. Address rejected on SPI
+        let addr_on_spi = format!(
+            r#"{SAMPLE_MINIATA_CFG}
+[aux_sensor imu]
+kind: imu6
+driver: lsm6dsv
+bus: SPI1
+address: 0x6A
+cs_pin: PA4
+"#
+        );
+        let err = parse_barefoc_cfg(&addr_on_spi).unwrap_err();
+        assert!(err.contains("must not specify 'address'"), "got: {err}");
+
+        // 7. Duplicate cs_pin on SPI
+        let dup_cs = format!(
+            r#"{SAMPLE_MINIATA_CFG}
+[aux_sensor imu]
+kind: imu6
+driver: lsm6dsv
+bus: SPI1
+cs_pin: PA4
+
+[aux_sensor accel]
+kind: accel3
+driver: stk8328
+bus: SPI1
+cs_pin: PA4
+"#
+        );
+        let err = parse_barefoc_cfg(&dup_cs).unwrap_err();
+        assert!(err.contains("Pin conflict"), "got: {err}");
+
+        // 8. rate_hz == 0 rejected
+        let zero_rate = format!(
+            r#"{SAMPLE_MINIATA_CFG}
+[aux_sensor imu]
+kind: imu6
+driver: lsm6dsv
+bus: I2C1
+address: 0x6A
+rate_hz: 0
+"#
+        );
+        let err = parse_barefoc_cfg(&zero_rate).unwrap_err();
+        assert!(err.contains("rate_hz"), "got: {err}");
     }
